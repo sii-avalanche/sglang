@@ -547,6 +547,18 @@ class FINISH_LENGTH(BaseFinishReason):
         }
 
 
+class FINISH_REPEAT(BaseFinishReason):
+    def __init__(self, repeat_length: int):
+        super().__init__()
+        self.repeat_length = repeat_length
+
+    def to_json(self):
+        return {
+            "type": "repeat",
+            "repeat_length": self.repeat_length,
+        }
+
+
 class FINISH_ABORT(BaseFinishReason):
     def __init__(self, message=None, status_code=None, err_type=None):
         super().__init__()

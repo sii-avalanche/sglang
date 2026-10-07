@@ -96,6 +96,7 @@ from sglang.srt.managers.kv_hints import KvHintsEnvelope
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     FINISH_LENGTH,
+    FINISH_REPEAT,
     FINISH_MATCHED_STR,
     FINISH_MATCHED_TOKEN,
     FINISHED_MATCHED_REGEX,
@@ -884,6 +885,8 @@ class Req(ReqDllmMixin):
         # For hisparse
         self.hisparse_staging = False
 
+        self.init_rolling_hash_state()
+
         # Snapshot of the scheduler prefill-token counter taken at waiting_queue entry; used by HRRN aging.
         self.arrival_processed_tokens: int = 0
 
@@ -1496,6 +1499,28 @@ class Req(ReqDllmMixin):
         elsewhere (a beam group, the dLLM context limit)."""
         self.finished_reason = reason
 
+    def init_rolling_hash_state(self):
+        from sglang.srt.managers.utils import RollingHashState
+
+        if self.sampling_params.repeat_min_count > 1:
+            self.rolling_hash_state = RollingHashState(
+                min_count=self.sampling_params.repeat_min_count,
+                min_repeat_length=self.sampling_params.repeat_min_length,
+                max_repeat_length=self.sampling_params.repeat_max_length,
+            )
+        else:
+            self.rolling_hash_state = None
+
+    def _check_repetition_penalty_finish(self):
+        if self.rolling_hash_state is None:
+            return False
+        assert len(self.output_ids) > self.rolling_hash_state.current_length
+        if (repeat_length := self.rolling_hash_state.has_repeat(self.output_ids)) > 0:
+            logger.warning(f"There is a repeat req with repeat length {repeat_length}")
+            self.finished_reason = FINISH_REPEAT(repeat_length=repeat_length)
+            return True
+        return False
+
     def update_finish_state(self, new_accepted_len: int = 1):
         if self.finished():
             return
@@ -1539,6 +1564,9 @@ class Req(ReqDllmMixin):
             self.finished_reason = FINISH_MATCHED_TOKEN(matched=self.output_ids[-1])
             return
 
+        if self._check_repetition_penalty_finish():
+            return
+
     def reset_for_retract(self):
         # Increment retraction count before resetting other state. We should not reset this
         # since we are tracking the total number of retractions for each request.
@@ -1579,6 +1607,10 @@ class Req(ReqDllmMixin):
             self.weight_version_events = truncate_weight_version_events(
                 self.weight_version_events, num_kept_tokens=self.send_token_offset
             )
+            # Discarding output_ids invalidates the repetition-detection state,
+            # whose cached prefix hashes / current_length still describe the old
+            # (now-gone) output. Rebuild it so re-generation starts clean.
+            self.init_rolling_hash_state()
         # Reads output_ids, which input_embeds discards above.
         self.reset_dllm_progress()
 
