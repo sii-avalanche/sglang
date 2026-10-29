@@ -303,6 +303,8 @@ class GenerateReqInput:
     return_flat_raw_top_logprobs: bool = False
     # Return output top logprobs the same way, on the finished response only.
     return_flat_raw_output_top_logprobs: bool = False
+    # Base64-encode compact output top logprobs for score-centering candidates.
+    return_compact_top_logprobs: bool = False
     # Base64-encode the flat arrays. Requires one of the two flags above.
     return_flat_raw_top_logprobs_b64: bool = False
     # Return output sampling masks as flat arrays plus row lengths instead of the
@@ -501,6 +503,11 @@ class GenerateReqInput:
         self._validate_rid_uniqueness()
 
     def _validate_inputs(self):
+        if self.return_compact_top_logprobs:
+            widths = self.top_logprobs_num if isinstance(self.top_logprobs_num, list) else [self.top_logprobs_num]
+            enabled = self.return_logprob if isinstance(self.return_logprob, list) else [self.return_logprob]
+            if self.stream or not all(enabled) or any(not isinstance(k, int) or k <= 0 for k in widths):
+                raise ValueError("Compact candidates require non-streaming return_logprob and positive top_logprobs_num")
         """Validate that the input configuration is valid."""
         if (
             self.text is None and self.input_ids is None and self.input_embeds is None
@@ -1133,6 +1140,7 @@ class GenerateReqInput:
             return_flat_raw_top_logprobs_b64=self.return_flat_raw_top_logprobs_b64,
             return_flat_raw_sampling_mask=self.return_flat_raw_sampling_mask,
             return_flat_raw_sampling_mask_b64=self.return_flat_raw_sampling_mask_b64,
+            return_compact_top_logprobs=self.return_compact_top_logprobs,
             stream=self.stream,
             log_metrics=self.log_metrics,
             return_hidden_states=(

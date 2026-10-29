@@ -576,6 +576,25 @@ def _build_top_logprobs_weights_fields(
     return {"input_top_logprobs_weights_flat": weights.reshape(-1).tolist()}
 
 
+def _encode_output_top_logprobs(values, indices, width):
+    """Versioned little-endian arrays; no token-text expansion or JSON number lists."""
+    if len(values) != len(indices):
+        raise ValueError("Candidate row counts differ")
+    ids = np.full((len(values), width), -1, dtype="<i4")
+    logps = np.full((len(values), width), -np.inf, dtype="<f4")
+    for row, (scores, tokens) in enumerate(zip(values, indices)):
+        if len(scores) != len(tokens) or len(tokens) > width:
+            raise ValueError("Invalid candidate width")
+        ids[row, : len(tokens)] = tokens
+        logps[row, : len(scores)] = scores
+    return {
+        "version": 1,
+        "shape": [len(values), width],
+        "ids_i32_le": pybase64.b64encode(ids.tobytes()).decode("ascii"),
+        "logps_f32_le": pybase64.b64encode(logps.tobytes()).decode("ascii"),
+    }
+
+
 class InputFormat(Enum):
     """Input format types for tokenization handling."""
 
@@ -3655,9 +3674,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
                 meta_info.update(state.input_top_logprobs_weights_fields)
             use_flat_output = state.obj.return_flat_raw_output_top_logprobs
+            use_compact_output = getattr(
+                state.obj, "return_compact_top_logprobs", False
+            )
             # Built once on the finished response; streaming is rejected and
             # only that response reaches a non-streaming client.
-            if use_flat_output and finished:
+            if use_compact_output:
+                meta_info["output_top_logprobs_compact"] = _encode_output_top_logprobs(
+                    state.output_top_logprobs_val,
+                    state.output_top_logprobs_idx,
+                    top_logprobs_num,
+                )
+            elif use_flat_output and finished:
                 try:
                     meta_info.update(
                         _build_flat_top_logprobs_fields(
@@ -3675,7 +3703,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         meta_info.get("id"),
                         e,
                     )
-            if not use_flat_output:
+            if not use_compact_output and not use_flat_output:
                 if len(state.output_top_logprobs_val) > len(state.output_top_logprobs):
                     state.output_top_logprobs.extend(
                         self.detokenize_top_logprobs_tokens(
