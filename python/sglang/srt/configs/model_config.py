@@ -1409,6 +1409,10 @@ class ModelConfig:
                     "first_k_dense_replace",
                     getattr(self.hf_config, "n_dense_layers", 0),
                 ),
+                (
+                    "router_fp32",
+                    getattr(self.hf_config, "dmodel_router_dtype", None) == "float32",
+                ),
             ):
                 if not hasattr(self.hf_config, attr):
                     setattr(self.hf_config, attr, default)
