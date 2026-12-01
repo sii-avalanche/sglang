@@ -3107,21 +3107,19 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                 # V4.1 runs its FP4 routed experts on MXFP8 activations
                 self.mlp.experts.fp8_activations = config.model_type == "deepseek_v41"
         else:
-            from sglang.srt.layers.moe import enable_moe_dense_fully_dp
+            from sglang.srt.layers.layer_boundary import is_dense_ffn_fully_dp
 
-            if enable_moe_dense_fully_dp():
-                mlp_tp_rank, mlp_tp_size = 0, 1
-            else:
-                mlp_tp_rank, mlp_tp_size = None, None
+            mlp_parallel_group = "replicated" if is_dense_ffn_fully_dp() else "tp"
             self.mlp = deepseek_v2.DeepseekV2MLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=add_prefix("mlp", prefix),
-                tp_rank=mlp_tp_rank,
-                tp_size=mlp_tp_size,
+                parallel_group=mlp_parallel_group,
                 swiglu_limit=getattr(config, "swiglu_limit", None),
+                reduce_results=False,
+                allow_fused_down=False,
             )
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -3514,7 +3512,9 @@ class DeepseekV4DecoderLayerBase(nn.Module):
     def _can_fuse_ffn_mhc(self) -> bool:
         """The MoE counterpart of `_can_fuse_attn_mhc`."""
         return (
-            mhc.fused_mhc_tp_ok(self.mlp.tp_size)
+            self.is_layer_sparse
+            and not self.is_identity_hc
+            and mhc.fused_mhc_tp_ok(self.mlp.tp_size)
             and get_moe_a2a_backend().is_none()
             and not self.mlp._shared_expert_tp1
             and not should_skip_post_experts_all_reduce(is_tp_path=True)
