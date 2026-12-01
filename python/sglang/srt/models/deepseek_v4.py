@@ -3629,18 +3629,8 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
                 )
                 return output.finish(hidden_states)
         else:
-            from sglang.srt.layers.moe import enable_moe_dense_fully_dp
-
             with self.ffn_boundary.exit(forward_batch) as output:
-                if get_parallel().attn_dp_size > 1 and not enable_moe_dense_fully_dp():
-                    global_hidden = get_global_dp_buffer(get_parallel().tp_group)
-                    dp_gather_replicate(global_hidden, hidden_states, forward_batch)
-                    global_hidden = self.mlp(global_hidden, forward_batch)
-                    local_hidden = get_local_dp_buffer(get_parallel().tp_group)
-                    dp_scatter(local_hidden, global_hidden, forward_batch)
-                    hidden_states = local_hidden
-                else:
-                    hidden_states = self.mlp(hidden_states, forward_batch)
+                hidden_states = self.mlp(hidden_states, forward_batch)
                 return output.finish(hidden_states)
 
     @functools.cached_property
