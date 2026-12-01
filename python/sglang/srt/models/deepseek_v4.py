@@ -610,7 +610,16 @@ def _resolve_dsv4_rope_config(
         main_cfg = rope_scaling.get("main")
         if isinstance(main_cfg, dict) and "rope_theta" in main_cfg:
             rope_theta = main_cfg["rope_theta"]
-        rope_scaling = rope_scaling["compress"]
+        compress_cfg = rope_scaling["compress"]
+        rope_scaling = {
+            "type": "yarn",
+            "factor": compress_cfg["factor"],
+            "original_max_position_embeddings": compress_cfg[
+                "original_max_position_embeddings"
+            ],
+            "beta_fast": compress_cfg.get("beta_fast", 32),
+            "beta_slow": compress_cfg.get("beta_slow", 1),
+        }
     return rope_theta, (dict(rope_scaling) if rope_scaling else None)
 
 
