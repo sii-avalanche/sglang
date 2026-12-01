@@ -1395,6 +1395,35 @@ class ModelConfig:
             or "DeepseekV4ForCausalLMNextN" in self.hf_config.architectures
             or "DeepseekV4ForCausalLMDSpark" in self.hf_config.architectures
         ):
+            # Populate V4 defaults when loaded via trust_remote_code custom config
+            # (e.g. DModelDeepSeekV4FlashConfig for n266).
+            for attr, default in (
+                ("hc_residual_mode", "manifold"),
+                ("hc_pre_from_prev_sublayer", False),
+                ("q_head_norm", True),
+                ("kv_source_layer_ids", ()),
+                ("index_source_layer_ids", ()),
+                ("n_group", 1),
+                ("topk_group", 1),
+                (
+                    "first_k_dense_replace",
+                    getattr(self.hf_config, "n_dense_layers", 0),
+                ),
+                (
+                    "router_fp32",
+                    getattr(self.hf_config, "dmodel_router_dtype", None) == "float32",
+                ),
+            ):
+                if not hasattr(self.hf_config, attr):
+                    setattr(self.hf_config, attr, default)
+            if getattr(self.hf_config, "model_type", None) == "dmodel_deepseek_v4_flash":
+                for dropped in ("layer_types", "compress_rates", "auto_map"):
+                    if hasattr(self.hf_config, dropped):
+                        delattr(self.hf_config, dropped)
+                if getattr(self.hf_config, "bos_token_id", None) is None:
+                    self.hf_config.bos_token_id = 0
+                if getattr(self.hf_config, "eos_token_id", None) is None:
+                    self.hf_config.eos_token_id = 1
             self.qk_rope_head_dim = self.hf_config.qk_rope_head_dim
             self.qk_nope_head_dim = self.hf_config.head_dim - self.qk_rope_head_dim
             self.window_size = self.hf_config.sliding_window
@@ -1403,7 +1432,27 @@ class ModelConfig:
             self.index_head_dim = self.hf_config.index_head_dim
             self.compress_ratios = self.hf_config.compress_ratios
             self.attention_arch = AttentionArch.MHA
-            self._init_mla_scaling(self.hf_config.rope_scaling)
+            v4_rope_scaling = self.hf_config.rope_scaling
+            if isinstance(v4_rope_scaling, dict) and isinstance(
+                v4_rope_scaling.get("compress"), dict
+            ):
+                main_cfg = v4_rope_scaling.get("main") or {}
+                compress_cfg = v4_rope_scaling["compress"]
+                if "rope_theta" in main_cfg:
+                    self.hf_config.rope_theta = main_cfg["rope_theta"]
+                if "rope_theta" in compress_cfg:
+                    self.hf_config.compress_rope_theta = compress_cfg["rope_theta"]
+                v4_rope_scaling = {
+                    "type": "yarn",
+                    "factor": compress_cfg["factor"],
+                    "original_max_position_embeddings": compress_cfg[
+                        "original_max_position_embeddings"
+                    ],
+                    "beta_fast": compress_cfg.get("beta_fast", 32),
+                    "beta_slow": compress_cfg.get("beta_slow", 1),
+                }
+                self.hf_config.rope_scaling = v4_rope_scaling
+            self._init_mla_scaling(v4_rope_scaling)
         elif "Glm4MoeForCausalLMNextN" in self.hf_config.architectures:
             if self.head_dim is None:
                 self.head_dim = (

@@ -1257,6 +1257,18 @@ def fused_topk(
     topk_ids = torch.empty(M, topk, dtype=torch.int32, device=hidden_states.device)
 
     if scoring_func == "softmax":
+        if correction_bias is not None:
+            # Biased softmax routing (noaux_tc): bias ranks experts after softmax,
+            # while topk_weights remain bias-free.
+            topk_weights, topk_ids = fused_topk_torch_native(
+                hidden_states,
+                gating_output.float(),
+                topk,
+                renormalize,
+                correction_bias=correction_bias.float(),
+                scoring_func="softmax",
+            )
+            return topk_weights.to(torch.float32), topk_ids.to(torch.int32)
         use_rocm_triton = _use_rocm_triton_softmax_topk(
             hidden_states,
             gating_output,

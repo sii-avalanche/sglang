@@ -686,8 +686,16 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 device=gateup_output.device,
                 dtype=torch.bfloat16,
             )
-            _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
+            if self.swiglu_limit is not None:
+                # Clip gate/up before SiLU, retaining BF16 between the GEMMs.
+                silu_and_mul_clamp(
+                    gateup_output.view(-1, N), down_input, self.swiglu_limit
+                )
+            else:
+                _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
         else:
+            if self.swiglu_limit is not None:
+                gateup_output = _apply_swiglu_limit(gateup_output, self.swiglu_limit)
             down_input = _silu_and_mul_musa(gateup_output.view(-1, N))
         del gateup_output
 
@@ -956,7 +964,9 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         )
 
         # Act
-        silu_and_mul_masked_fwd(gateup_output, down_input, masked_m)
+        silu_and_mul_masked_fwd(
+            gateup_output, down_input, masked_m, swiglu_limit=self.swiglu_limit
+        )
         del gateup_output
 
         # GroupGemm-1

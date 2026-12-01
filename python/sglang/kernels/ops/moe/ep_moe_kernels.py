@@ -604,6 +604,7 @@ def _silu_and_mul_kernel(
     size_n,
     BLOCK_N: tl.constexpr,
     NUM_STAGE: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr,
 ):
     expert_id = tl.program_id(2)
     token_id = tl.program_id(1)
@@ -635,6 +636,10 @@ def _silu_and_mul_kernel(
             mask=offs_in_d < size_n,
             other=0.0,
         ).to(tl.float32)
+        if SWIGLU_LIMIT is not None:
+            # Gate has only an upper bound; up has symmetric bounds.
+            gate = tl.minimum(gate, SWIGLU_LIMIT)
+            up = tl.minimum(tl.maximum(up, -SWIGLU_LIMIT), SWIGLU_LIMIT)
         gate = gate / (1 + tl.exp(-gate))
         gate_up = up * gate
         # Compute SiLU in fp32 for better precision, then cast back to the
@@ -651,6 +656,7 @@ def silu_and_mul_masked_fwd(
     input: torch.Tensor,
     output: torch.Tensor,
     masked_m: torch.Tensor,
+    swiglu_limit: Optional[float] = None,
 ):
     """
     input shape [expert_num, token_num_padded, hidden_dim], dtype bf16
@@ -695,6 +701,7 @@ def silu_and_mul_masked_fwd(
         size_n,
         BLOCK_N=BLOCK_N,
         NUM_STAGE=NUM_STAGES,
+        SWIGLU_LIMIT=swiglu_limit,
         num_warps=num_warps,
     )
     return output
