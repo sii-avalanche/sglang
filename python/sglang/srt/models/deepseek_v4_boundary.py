@@ -405,16 +405,28 @@ def stages(config, layer_id, *, layer=None):
     if layer is None:
         from sglang.srt.models.deepseek_v4 import (
             _is_fused_mhc_post_pre_enabled_xpu,
+            _is_identity_hc,
             is_cross_layer_mhc_fusion_enabled,
         )
 
-        lagged = config.hc_pre_from_prev_sublayer
+        identity_hc = _is_identity_hc(config)
+        lagged = False if identity_hc else getattr(config, "hc_pre_from_prev_sublayer", False)
         fused = (
-            is_cross_layer_mhc_fusion_enabled() or _is_fused_mhc_post_pre_enabled_xpu()
+            False
+            if identity_hc
+            else (
+                is_cross_layer_mhc_fusion_enabled()
+                or _is_fused_mhc_post_pre_enabled_xpu()
+            )
         )
+        first_k_dense_replace = getattr(
+            config, "first_k_dense_replace", getattr(config, "n_dense_layers", 0)
+        )
+        is_sparse = layer_id >= first_k_dense_replace
     else:
         lagged = layer.boundary_pre_from_prev
         fused = layer.boundary_mhc_fusions and layer.use_fused_mhc_post_pre
+        is_sparse = getattr(layer, "is_layer_sparse", True)
     applied = False if lagged else not fused
     if layer is None:
         read = ReadFacts.of(HcRead(None, True))
@@ -441,13 +453,17 @@ def stages(config, layer_id, *, layer=None):
             ),
         ),
         declare_ffn(
-            sparse=True,
+            sparse=is_sparse,
             read=HcRead(layer, False) if layer is not None else read,
             update=fu,
-            row_transport=RowTransport(
-                table_ffn,
-                layer._bind_moe_transport if layer is not None else None,
-                overlapped_rows=overlapped_ffn,
+            row_transport=(
+                RowTransport(
+                    table_ffn,
+                    layer._bind_moe_transport if layer is not None else None,
+                    overlapped_rows=overlapped_ffn,
+                )
+                if is_sparse
+                else None
             ),
         ),
     )

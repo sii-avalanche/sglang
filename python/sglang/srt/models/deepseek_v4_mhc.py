@@ -107,6 +107,7 @@ class HcConfig(NamedTuple):
     hidden: int
     pre_from_prev: bool
     cp_prefill: bool
+    identity_hc: bool = False
 
 
 class HcSubLayer(NamedTuple):
@@ -506,11 +507,24 @@ def post(
     x: torch.Tensor,
     residual: torch.Tensor,
     post_mix: torch.Tensor,
-    comb: torch.Tensor,
+    comb: Optional[torch.Tensor],
 ) -> torch.Tensor:
     """``R'[i] = post[i] * x + sum_j comb[j][i] * R[j]``, by whichever kernel fits."""
     if x.shape[0] == 0:
         return torch.empty((0, cfg.mult, x.shape[-1]), dtype=x.dtype, device=x.device)
+
+    if cfg.identity_hc or comb is None:
+        assert residual.shape == (x.shape[0], cfg.mult, x.shape[-1])
+        assert post_mix.shape == (x.shape[0], cfg.mult)
+
+        @compile_in_capture_mode
+        def ihc_post_torch_impl(x, residual, post_mix):
+            return (
+                residual.float()
+                + post_mix.float().unsqueeze(-1) * x.float().unsqueeze(1)
+            ).type_as(x)
+
+        return ihc_post_torch_impl(x, residual, post_mix)
 
     if _is_npu:
         if not is_npu_arch35():
