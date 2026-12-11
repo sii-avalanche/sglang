@@ -44,7 +44,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     sglang_per_token_group_quant_fp8,
 )
 from sglang.srt.compilation.compilation_config import register_split_op
-from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
+from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config, resolve_swiglu_limits
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -98,7 +98,10 @@ from sglang.srt.layers.dp_attention import (
     is_dp_gatherv_active,
 )
 from sglang.srt.layers.engram import Engram, EngramHasher, EngramLayout
-from sglang.srt.layers.layer_boundary import get_attn_tp_context
+from sglang.srt.layers.layer_boundary import (
+    enable_moe_dense_fully_dp,
+    get_attn_tp_context,
+)
 from sglang.srt.layers.layer_boundary.adapters.context_parallel import (
     dsa_cp_gather_hidden_states,
     dsa_cp_reduce_scatter_hidden_states,
@@ -2692,6 +2695,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             config, "first_k_dense_replace", getattr(config, "n_dense_layers", 0)
         )
         self.is_layer_sparse = is_nextn or (layer_id >= first_k_dense_replace)
+        self._dense_mlp_fully_dp = False
         if self.is_layer_sparse:
             self.mlp = deepseek_v2.DeepseekV2MoE(
                 config=config,
@@ -2706,12 +2710,25 @@ class DeepseekV4DecoderLayer(nn.Module):
                 and getattr(config, "vision_n_layers", 0) > 0,
             )
         else:
-            from sglang.srt.layers.layer_boundary import enable_moe_dense_fully_dp
-
-            if enable_moe_dense_fully_dp():
+            self._dense_mlp_fully_dp = enable_moe_dense_fully_dp()
+            if (
+                is_dsa_enable_prefill_cp()
+                and not self._dense_mlp_fully_dp
+                and (
+                    get_parallel().attn_dp_size > 1
+                    or get_parallel().attn_tp_size > 1
+                )
+            ):
+                raise ValueError(
+                    "DeepSeek-V4 dense MLP layers under DSA prefill CP with "
+                    "attn_dp_size > 1 or attn_tp_size > 1 require "
+                    "--moe-dense-tp-size 1 (fully-DP dense FFN)."
+                )
+            if self._dense_mlp_fully_dp:
                 mlp_tp_rank, mlp_tp_size = 0, 1
             else:
                 mlp_tp_rank, mlp_tp_size = None, None
+            swiglu_limit, _ = resolve_swiglu_limits(config)
             self.mlp = deepseek_v2.DeepseekV2MLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
@@ -2720,7 +2737,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 prefix=add_prefix("mlp", prefix),
                 tp_rank=mlp_tp_rank,
                 tp_size=mlp_tp_size,
-                swiglu_limit=getattr(config, "swiglu_limit", None),
+                swiglu_limit=swiglu_limit,
             )
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -3828,7 +3845,8 @@ class DeepseekV4DecoderLayer(nn.Module):
             and get_moe_a2a_backend().is_none()
             and not get_forward().sp_active
             and not self.dsa_enable_prefill_cp
-            and not self.mlp._shared_expert_tp1
+            and self.is_layer_sparse
+            and not getattr(self.mlp, "_shared_expert_tp1", False)
             and self.mlp.tp_size == 4
             and (not medium_verify or not is_batch_invariant_mode_enabled())
         ):
@@ -3845,6 +3863,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 mhc.norm_eps = next_norm.variance_epsilon
         if (
             prefill_overlap
+            and self.is_layer_sparse
             and self.mlp.tp_size == 4
             and get_moe_a2a_backend().is_none()
         ):
@@ -3901,26 +3920,30 @@ class DeepseekV4DecoderLayer(nn.Module):
     ) -> torch.Tensor:
         _use_cp = self.dsa_enable_prefill_cp and dsa_use_prefill_cp(forward_batch)
         if not self.is_layer_sparse:
-            from sglang.srt.layers.layer_boundary import enable_moe_dense_fully_dp
-
+            dense_fully_dp = self._dense_mlp_fully_dp or enable_moe_dense_fully_dp()
             if _use_cp:
-                if enable_moe_dense_fully_dp():
+                if dense_fully_dp:
                     return self.mlp(hidden_states, forward_batch)
+                if (
+                    get_parallel().attn_dp_size > 1
+                    or get_parallel().attn_tp_size > 1
+                ):
+                    raise ValueError(
+                        "DeepSeek-V4 dense MLP layers under DSA prefill CP with "
+                        "attn_dp_size > 1 or attn_tp_size > 1 require "
+                        "--moe-dense-tp-size 1."
+                    )
                 hidden_states = dsa_cp_gather_hidden_states(hidden_states)
-                with torch.no_grad():
-                    orig_reduce = self.mlp.down_proj.reduce_results
-                    self.mlp.down_proj.reduce_results = False
-                    try:
-                        hidden_states = self.mlp(hidden_states, forward_batch)
-                    finally:
-                        self.mlp.down_proj.reduce_results = orig_reduce
-                return dsa_cp_reduce_scatter_hidden_states(hidden_states)
+                hidden_states = self.mlp(
+                    hidden_states, forward_batch, skip_all_reduce=True
+                )
+                return dsa_cp_reduce_scatter_hidden_states(hidden_states).clone()
 
-            if get_parallel().attn_dp_size > 1 and not enable_moe_dense_fully_dp():
+            if get_parallel().attn_dp_size > 1 and not dense_fully_dp:
                 global_hidden = get_global_dp_buffer(get_parallel().tp_group)
                 dp_gather_replicate(global_hidden, hidden_states, forward_batch)
                 global_hidden = self.mlp(global_hidden, forward_batch)
-                local_hidden = get_local_dp_buffer(get_parallel().tp_group)
+                local_hidden = torch.empty_like(hidden_states)
                 dp_scatter(local_hidden, global_hidden, forward_batch)
                 return local_hidden
 
@@ -4748,6 +4771,28 @@ class DeepseekV4Model(nn.Module):
         """
         from sglang.srt.layers.moe import is_tbo_enabled
 
+    def _tbo_sparse_start_layer(self) -> Optional[int]:
+        """Return the first sparse layer index ``dense_end`` when ``[start_layer, dense_end)``
+        are leading dense layers and ``[dense_end, end_layer)`` is a non-empty contiguous
+        sparse MoE suffix; return ``None`` if no valid sparse suffix exists.
+        """
+        dense_end = self.start_layer
+        while dense_end < self.end_layer and not getattr(
+            self.layers[dense_end], "is_layer_sparse", True
+        ):
+            dense_end += 1
+        if dense_end >= self.end_layer:
+            return None
+        if not all(
+            getattr(self.layers[i], "is_layer_sparse", True)
+            for i in range(dense_end, self.end_layer)
+        ):
+            return None
+        return dense_end
+
+    def _can_run_tbo(self, forward_batch: ForwardBatch) -> bool:
+        from sglang.srt.layers.moe.utils import is_tbo_enabled
+
         path_ok = not dsa_use_prefill_cp(forward_batch) and (
             not _is_hip
             or not get_moe_a2a_backend().is_none()
@@ -4763,10 +4808,7 @@ class DeepseekV4Model(nn.Module):
             and forward_batch.global_forward_mode.is_extend_without_speculative()
             and path_ok
             and self.pp_group.world_size == 1
-            and all(
-                getattr(self.layers[i], "is_layer_sparse", True)
-                for i in range(self.start_layer, self.end_layer)
-            )
+            and self._tbo_sparse_start_layer() is not None
         )
 
     def _forward_layers_tbo(
@@ -4774,6 +4816,8 @@ class DeepseekV4Model(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        start_layer: Optional[int] = None,
+        end_layer: Optional[int] = None,
     ) -> torch.Tensor:
         from sglang.srt.batch_overlap.operations import execute_overlapped_operations
         from sglang.srt.batch_overlap.operations_strategy import OperationsStrategy
@@ -4782,7 +4826,9 @@ class DeepseekV4Model(nn.Module):
             _model_forward_tbo_merge_outputs,
         )
 
-        layers = [self.layers[i] for i in range(self.start_layer, self.end_layer)]
+        tbo_start = self.start_layer if start_layer is None else start_layer
+        tbo_end = self.end_layer if end_layer is None else end_layer
+        layers = [self.layers[i] for i in range(tbo_start, tbo_end)]
         operations_strategy = OperationsStrategy.init_new_tbo(
             layers, forward_batch.global_forward_mode
         )
@@ -4916,17 +4962,23 @@ class DeepseekV4Model(nn.Module):
             if hasattr(forward_batch, _attr):
                 delattr(forward_batch, _attr)
 
-        run_tbo = self._can_run_tbo(forward_batch) and not capture_dspark
+        tbo_sparse_start = (
+            self._tbo_sparse_start_layer()
+            if (self._can_run_tbo(forward_batch) and not capture_dspark)
+            else None
+        )
+        run_tbo = tbo_sparse_start is not None
 
-        if _is_npu and not run_tbo:
-            # Rope cos/sin for the whole forward: one bf16 gather per rope
+        if _is_npu and (not run_tbo or tbo_sparse_start > self.start_layer):
+            # Rope cos/sin for the sequential layers: one bf16 gather per rope
             # config on the current stream, before the layer loop forks the
             # KV/Q side streams. TBO children carry their own positions and
             # recompute per layer.
+            seq_end = tbo_sparse_start if run_tbo else self.end_layer
             prime_rope_cos_sin(
                 (
                     self.layers[i].self_attn
-                    for i in range(self.start_layer, self.end_layer)
+                    for i in range(self.start_layer, seq_end)
                 ),
                 forward_batch,
                 positions,
@@ -4945,12 +4997,36 @@ class DeepseekV4Model(nn.Module):
                 dspark_aux_hidden_states,
             )
         elif run_tbo:
-            # Two-batch-overlap prefill (EP / mori). Cross-layer mHC fusion is
-            # disabled here (each layer self-contained), so no trailing hc_post.
+            assert tbo_sparse_start is not None
+            if tbo_sparse_start > self.start_layer:
+                use_fused = self.use_fused_mhc_post_pre
+                prev_residual, prev_post, prev_comb = None, None, None
+                last_dense_layer = None
+                for i in range(self.start_layer, tbo_sparse_start):
+                    layer = self.layers[i]
+                    last_dense_layer = layer
+                    hidden_states, prev_residual, prev_post, prev_comb = layer(
+                        positions=positions,
+                        hidden_states=hidden_states,
+                        forward_batch=forward_batch,
+                        input_ids=input_ids,
+                        input_ids_global=input_ids_global,
+                        prev_residual=prev_residual,
+                        prev_post=prev_post,
+                        prev_comb=prev_comb,
+                    )
+                if use_fused and last_dense_layer is not None:
+                    hidden_states = last_dense_layer.hc_post(
+                        hidden_states, prev_residual, prev_post, prev_comb
+                    )
+            # Two-batch-overlap prefill (EP / mori) on the sparse MoE slice.
+            # Cross-layer mHC fusion is disabled here (each layer self-contained).
             hidden_states = self._forward_layers_tbo(
                 positions=positions,
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
+                start_layer=tbo_sparse_start,
+                end_layer=self.end_layer,
             )
         else:
             use_fused = self.use_fused_mhc_post_pre
@@ -5099,25 +5175,37 @@ class DeepseekV4ForCausalLM(nn.Module):
         self.end_layer = self.model.end_layer
 
         self.init_unified_loader_mappings()
+        self.reset_weight_update_session()
 
         # update_weights_from_disk/_tensor/_distributed re-enter load_weights
         # mid-serving (RL refit sends many partial batches); the prewarm and
         # its barrier must only run on the first (startup) load.
         self._mhc_prewarmed_at_load = False
 
-    def mutate_weight_preload(self, name: str) -> str:
-        """Remap DModel native names and fused shared experts before ParameterMapper lookup."""
+    def _remap_checkpoint_weight_name(
+        self, name: str, *, is_nextn: bool = False, remap_fused_shared: bool = True
+    ) -> str:
         name = self.remap_weight_name_to_dpsk_hf_format(
             name,
-            is_nextn=False,
+            is_nextn=is_nextn,
             num_hidden_layers=self.config.num_hidden_layers,
         )
-        if self.num_fused_shared_experts > 0 and "mlp.shared_experts" in name:
-            return name.replace(
+        if (
+            remap_fused_shared
+            and self.num_fused_shared_experts > 0
+            and "mlp.shared_experts" in name
+        ):
+            name = name.replace(
                 "mlp.shared_experts",
                 f"mlp.experts.{self.config.n_routed_experts}",
             )
         return name
+
+    def mutate_weight_preload(self, name: str) -> str:
+        """Remap DModel native names and fused shared experts before ParameterMapper lookup."""
+        return self._remap_checkpoint_weight_name(
+            name, is_nextn=False, remap_fused_shared=True
+        )
 
     def custom_scale_remap(self, name: str) -> str:
         for scale in ["k_scale", "v_scale"]:
@@ -5125,34 +5213,70 @@ class DeepseekV4ForCausalLM(nn.Module):
                 return name.replace(f"{scale[0]}_proj", "attn_mqa")
         return name
 
-    def init_unified_loader_mappings(self) -> None:
-        """Populate stacked/expert mappings consumed by ParameterMapper (e.g. P2P RL weight sync)."""
-        self.stacked_params_mapping = list(DEEPSEEK_V4_STACKED_PARAMS_MAPPING)
-        self.stacked_params_mapping.extend(
-            [
-                (".compressor.wkv_gate.", ".compressor.wkv.", 0),
-                (".compressor.wkv_gate.", ".compressor.wgate.", 1),
-            ]
-        )
-        if envs.SGLANG_OPT_FUSE_WQA_WKV.get():
-            self.stacked_params_mapping.extend(
-                [
-                    (".self_attn.wqkv_a.", ".self_attn.wq_a.", 0),
-                    (".self_attn.wqkv_a.", ".self_attn.wkv.", 1),
-                ]
-            )
-        self.expert_params_mapping = FusedMoE.make_expert_params_mapping(
+    def _build_expert_params_mapping(self):
+        expert_params_mapping = FusedMoE.make_expert_params_mapping(
             ckpt_gate_proj_name="gate_proj",
             ckpt_down_proj_name="down_proj",
             ckpt_up_proj_name="up_proj",
             num_experts=self.config.n_routed_experts + self.num_fused_shared_experts,
         )
         if is_wint4afp8_or_wint4a16_config(self.quant_config):
-            self.expert_params_mapping += (
+            expert_params_mapping += (
                 FusedMoE.make_expert_input_scale_params_mapping(
                     num_experts=self.config.n_routed_experts
                 )
             )
+        return expert_params_mapping
+
+    @staticmethod
+    def _build_stacked_params_mapping(
+        *, include_replicated_concat_pairs: bool, fuse_wqa_wkv: bool, has_wkv_gate: bool
+    ) -> List[Tuple[str, str, int]]:
+        """Build stacked parameter mappings from a single canonical source.
+
+        ``MergedColumnParallelLinear`` entries (`gate_up_proj`) accept a 3-arg
+        ``weight_loader(param, weight, shard_id)`` in ``load_weights``, whereas
+        ``ReplicatedLinear`` concatenated pairs (`wkv_gate`, `wqkv_a`) take a
+        2-arg ``weight_loader(param, fused_weight)`` in ``load_weights`` and
+        expose shard metadata via ``self.stacked_params_mapping`` for
+        ``ParameterMapper`` (e.g. P2P RL weight sync).
+        """
+        mapping = list(DEEPSEEK_V4_STACKED_PARAMS_MAPPING)
+        if include_replicated_concat_pairs:
+            if has_wkv_gate:
+                mapping.extend(
+                    [
+                        (".compressor.wkv_gate.", ".compressor.wkv.", 0),
+                        (".compressor.wkv_gate.", ".compressor.wgate.", 1),
+                    ]
+                )
+            if fuse_wqa_wkv:
+                mapping.extend(
+                    [
+                        (".self_attn.wqkv_a.", ".self_attn.wq_a.", 0),
+                        (".self_attn.wqkv_a.", ".self_attn.wkv.", 1),
+                    ]
+                )
+        return mapping
+
+    def init_unified_loader_mappings(self) -> None:
+        """Populate stacked/expert mappings consumed by ParameterMapper and load_weights."""
+        has_wkv_gate = any(
+            k.endswith(".compressor.wkv_gate.weight")
+            for k, _ in self.named_parameters()
+        )
+        fuse_wqa_wkv = envs.SGLANG_OPT_FUSE_WQA_WKV.get()
+        self._loader_stacked_params_mapping = self._build_stacked_params_mapping(
+            include_replicated_concat_pairs=False,
+            fuse_wqa_wkv=fuse_wqa_wkv,
+            has_wkv_gate=has_wkv_gate,
+        )
+        self.stacked_params_mapping = self._build_stacked_params_mapping(
+            include_replicated_concat_pairs=True,
+            fuse_wqa_wkv=fuse_wqa_wkv,
+            has_wkv_gate=has_wkv_gate,
+        )
+        self.expert_params_mapping = self._build_expert_params_mapping()
 
     @torch.inference_mode()
     def wants_prefill_autotune(self) -> bool:
@@ -5290,6 +5414,13 @@ class DeepseekV4ForCausalLM(nn.Module):
                 "routed experts, so they cannot be fused into the quantized "
                 "routed-expert path."
             )
+        swiglu_limit, swiglu_limit_shared = resolve_swiglu_limits(hf_config)
+        if swiglu_limit_shared != swiglu_limit:
+            return (
+                f"Shared experts use swiglu_limit_shared={swiglu_limit_shared} while "
+                f"routed experts use swiglu_limit={swiglu_limit}, so they cannot be "
+                "fused into a single-threshold FusedMoE kernel."
+            )
         if get_parallel().moe_ep_size > 1 and not uses_per_rank_fused_shared_slots():
             return (
                 "Expert parallelism keeps only a slice of the routed experts on "
@@ -5308,8 +5439,14 @@ class DeepseekV4ForCausalLM(nn.Module):
 
     def determine_num_fused_shared_experts(self):
         # The decision was installed by the loader; this only reads it.
+        swiglu_limit, swiglu_limit_shared = resolve_swiglu_limits(self.config)
         self.num_fused_shared_experts = (
-            0 if is_shared_experts_fusion_disabled() else self.config.n_shared_experts
+            0
+            if (
+                is_shared_experts_fusion_disabled()
+                or swiglu_limit_shared != swiglu_limit
+            )
+            else self.config.n_shared_experts
         )
 
     def forward(
@@ -5617,19 +5754,12 @@ class DeepseekV4ForCausalLM(nn.Module):
         if not (self.wo_a_fp8 or use_npu_arch35_mxfp8_wo_a(self.quant_config)):
             weights = _prepare_deepseek_v4_weights(weights, self.quant_config)
 
-        stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
-
-        expert_params_mapping = FusedMoE.make_expert_params_mapping(
-            ckpt_gate_proj_name="gate_proj",
-            ckpt_down_proj_name="down_proj",
-            ckpt_up_proj_name="up_proj",
-            num_experts=self.config.n_routed_experts + self.num_fused_shared_experts,
+        stacked_params_mapping = getattr(
+            self, "_loader_stacked_params_mapping", DEEPSEEK_V4_STACKED_PARAMS_MAPPING
         )
-
-        if is_wint4afp8_or_wint4a16_config(self.quant_config):
-            expert_params_mapping += FusedMoE.make_expert_input_scale_params_mapping(
-                num_experts=self.config.n_routed_experts
-            )
+        expert_params_mapping = getattr(self, "expert_params_mapping", None)
+        if expert_params_mapping is None:
+            expert_params_mapping = self._build_expert_params_mapping()
 
         cache_compressor_weight = {}
         COMPRESSOR_PART = ".compressor.w"
@@ -5681,10 +5811,8 @@ class DeepseekV4ForCausalLM(nn.Module):
                 try:
                     use_async_loading = should_async_load(loaded_weight)
 
-                    name = self.remap_weight_name_to_dpsk_hf_format(
-                        name,
-                        is_nextn=is_nextn,
-                        num_hidden_layers=self.config.num_hidden_layers,
+                    name = self._remap_checkpoint_weight_name(
+                        name, is_nextn=is_nextn, remap_fused_shared=False
                     )
 
                     # V4.1 checkpoint tensors with no module in the text model yet.
@@ -5917,12 +6045,7 @@ class DeepseekV4ForCausalLM(nn.Module):
                                 if (
                                     "k_scale" in name or "v_scale" in name
                                 ) and name not in params_dict:
-                                    for scale in ["k_scale", "v_scale"]:
-                                        if scale in name:
-                                            name = name.replace(
-                                                f"{scale[0]}_proj", "attn_mqa"
-                                            )
-                                            break
+                                    name = self.custom_scale_remap(name)
                                 if name not in params_dict:
                                     if not name.startswith("mtp"):
                                         logger.warning(
@@ -5961,14 +6084,21 @@ class DeepseekV4ForCausalLM(nn.Module):
         session_loaded = getattr(self, "_weight_update_session_loaded_params", None)
         if session_loaded is not None:
             session_loaded.update(loaded_params)
-        else:
-            unloaded_params = expected_params - loaded_params
-            if unloaded_params:
-                logger.warning(
-                    "Some weights are not initialized from checkpoints: "
-                    f"count={len(unloaded_params)}. "
-                    "Ignore this message for RL weight update."
-                )
+            session_weight_names = getattr(
+                self, "_weight_update_session_weight_names", None
+            )
+            if session_weight_names is not None:
+                session_weight_names.extend(weight_names)
+            self._weight_update_session_deferred_post_load = True
+            return
+
+        unloaded_params = expected_params - loaded_params
+        if unloaded_params:
+            logger.warning(
+                "Some weights are not initialized from checkpoints: "
+                f"count={len(unloaded_params)}. "
+                "Ignore this message for RL weight update."
+            )
 
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 
@@ -6002,39 +6132,73 @@ class DeepseekV4ForCausalLM(nn.Module):
             )
         }
 
+    def reset_weight_update_session(self) -> None:
+        self._weight_update_session_loaded_params = None
+        self._weight_update_session_weight_names = None
+        self._weight_update_session_deferred_post_load = False
+
     def begin_weight_update_session(self) -> None:
         self._weight_update_session_loaded_params = set()
+        self._weight_update_session_weight_names = []
+        self._weight_update_session_deferred_post_load = False
 
-    def finalize_weight_update_session(self, *, is_nextn: bool = False) -> dict:
+    def finalize_weight_update_session(
+        self, *, is_nextn: bool = False, abort: bool = False
+    ) -> dict:
         session_loaded = getattr(self, "_weight_update_session_loaded_params", None)
         if session_loaded is None:
             return {}
-        if len(session_loaded) == 0:
-            # Direct RDMA P2P updates write into registered GPU parameter addresses
-            # without invoking `load_weights()` on the receiver; sender-side
-            # `UpdateWeightP2P` verifies 100% remote parameter address coverage.
-            self._weight_update_session_loaded_params = None
-            return {"mode": "direct_rdma_p2p"}
-        expected = self._get_expected_checkpoint_params(
-            dict(self.named_parameters()).keys(), is_nextn=is_nextn
+        deferred_post_load = bool(
+            getattr(self, "_weight_update_session_deferred_post_load", False)
         )
-        loaded_expected = expected & session_loaded
-        missing = sorted(expected - session_loaded)
-        summary = {
-            "expected_params": len(expected),
-            "loaded_params": len(loaded_expected),
-            "missing_count": len(missing),
-            "sample_missing": missing[:20],
-        }
-        self._last_weight_update_accounting = summary
-        self._weight_update_session_loaded_params = None
-        log_info_on_rank0(
-            logger,
-            f"[WeightUpdate] DeepseekV4 session parameter accounting: "
-            f"loaded={len(loaded_expected)}/{len(expected)}, "
-            f"missing_count={len(missing)}, sample_missing={missing[:10]}",
+        session_weight_names = getattr(
+            self, "_weight_update_session_weight_names", None
         )
-        return summary
+        try:
+            if deferred_post_load:
+                self.post_load_weights(
+                    is_nextn=is_nextn, weight_names=session_weight_names
+                )
+                if not is_nextn:
+                    for i, layer in enumerate(self.model.layers):
+                        if getattr(layer, "engram", None) is not None:
+                            layer.engram.embed.finish_load(label=f"layer {i}")
+                    self._prewarm_mhc_kernels()
+            if abort:
+                return {"mode": "aborted", "loaded_params": len(session_loaded)}
+            if len(session_loaded) == 0:
+                # Direct RDMA P2P updates write into registered GPU parameter addresses
+                # without invoking `load_weights()` on the receiver; sender-side
+                # `UpdateWeightP2P` verifies 100% remote parameter address coverage.
+                return {"mode": "direct_rdma_p2p"}
+            expected = self._get_expected_checkpoint_params(
+                dict(self.named_parameters()).keys(), is_nextn=is_nextn
+            )
+            loaded_expected = expected & session_loaded
+            missing = sorted(expected - session_loaded)
+            summary = {
+                "expected_params": len(expected),
+                "loaded_params": len(loaded_expected),
+                "missing_count": len(missing),
+                "sample_missing": missing[:20],
+            }
+            self._last_weight_update_accounting = summary
+            log_info_on_rank0(
+                logger,
+                f"[WeightUpdate] DeepseekV4 session parameter accounting: "
+                f"loaded={len(loaded_expected)}/{len(expected)}, "
+                f"missing_count={len(missing)}, sample_missing={missing[:10]}",
+            )
+            if missing and not envs.SGLANG_ALLOW_PARTIAL_WEIGHT_UPDATE.get():
+                raise RuntimeError(
+                    f"[WeightUpdate] Incomplete DeepseekV4 weight update session: "
+                    f"loaded={len(loaded_expected)}/{len(expected)}, "
+                    f"missing_count={len(missing)}, sample_missing={missing[:10]}. "
+                    f"Set SGLANG_ALLOW_PARTIAL_WEIGHT_UPDATE=1 to bypass for partial-update tests."
+                )
+            return summary
+        finally:
+            self.reset_weight_update_session()
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight

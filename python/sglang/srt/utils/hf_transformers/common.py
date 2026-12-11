@@ -186,11 +186,62 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
 }
 
 
+def normalize_deepseek_v4_hf_config(hf_config) -> None:
+    """Populate DeepSeek-V4 / DModel N266 config defaults consistently whether
+    loaded via ``trust_remote_code`` or via SGLang's built-in config aliases.
+    """
+    head_dim = getattr(hf_config, "head_dim", 512)
+    qk_rope_head_dim = getattr(hf_config, "qk_rope_head_dim", 64)
+    for attr, default in (
+        ("hc_residual_mode", "manifold"),
+        ("hc_pre_from_prev_sublayer", False),
+        ("q_head_norm", True),
+        ("kv_source_layer_ids", ()),
+        ("index_source_layer_ids", ()),
+        ("candidate_source_layer_id", -1),
+        ("candidate_topk_blocks", 0),
+        ("candidate_block_size", 0),
+        ("engram_layer_ids", ()),
+        ("engram_num_embeddings", ()),
+        ("engram_max_ngram_size", 1),
+        ("engram_vocab_size", 0),
+        ("engram_n_heads", 0),
+        ("engram_head_dim", 0),
+        ("engram_pad_token_id", 2),
+        ("engram_compressed_vocab_size", 0),
+        ("n_group", 1),
+        ("topk_group", 1),
+        ("moe_layer_freq", 1),
+        ("kv_lora_rank", head_dim),
+        ("v_head_dim", head_dim),
+        ("qk_nope_head_dim", head_dim - qk_rope_head_dim),
+        ("first_k_dense_replace", getattr(hf_config, "n_dense_layers", 0)),
+        (
+            "router_fp32",
+            getattr(hf_config, "dmodel_router_dtype", None) == "float32",
+        ),
+    ):
+        if getattr(hf_config, attr, None) is None:
+            setattr(hf_config, attr, default)
+
+
+def is_deepseek_v4_family_config(hf_config) -> bool:
+    architectures = getattr(hf_config, "architectures", None) or ()
+    model_type = getattr(hf_config, "model_type", None)
+    return model_type in ("deepseek_v4", "dmodel_deepseek_v4_flash") or any(
+        arch
+        in (
+            "DeepseekV4ForCausalLM",
+            "DeepseekV4ForCausalLMNextN",
+            "DeepseekV4ForCausalLMDSpark",
+        )
+        for arch in architectures
+    )
+
+
 # DeepSeek V3.2 / V4 reuse the V3 config schema. Subclass the upstream
 # transformers class with each model_type so AutoConfig.register passes its
 # consistency check (which requires class.model_type == registered key).
-# Default-value divergences (e.g. V4's topk_group) are handled in
-# model_config.py post-load.
 try:
     from transformers import DeepseekV3Config as _HFDeepseekV3Config
 
@@ -217,14 +268,20 @@ try:
         engram_pad_token_id = 2
         engram_compressed_vocab_size = 0
 
+        def __init__(self, **kwargs):
+            kwargs.setdefault("n_group", 1)
+            kwargs.setdefault("topk_group", 1)
+            if "router_fp32" not in kwargs:
+                kwargs["router_fp32"] = kwargs.get("dmodel_router_dtype") == "float32"
+            super().__init__(**kwargs)
+            normalize_deepseek_v4_hf_config(self)
+
     class _DModelDeepseekV4FlashConfigAlias(_DeepseekV4ConfigAlias):
         model_type = "dmodel_deepseek_v4_flash"
 
         def __init__(self, **kwargs):
             head_dim = kwargs.get("head_dim", 512)
             qk_rope_head_dim = kwargs.get("qk_rope_head_dim", 64)
-            kwargs.setdefault("n_group", 1)
-            kwargs.setdefault("topk_group", 1)
             kwargs.setdefault("kv_lora_rank", head_dim)
             kwargs.setdefault("v_head_dim", head_dim)
             kwargs.setdefault("qk_nope_head_dim", head_dim - qk_rope_head_dim)

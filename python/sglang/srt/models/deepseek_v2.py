@@ -52,6 +52,7 @@ from sglang.srt.configs.model_config import (
     is_deepseek_dsa,
     is_glm_moe_dsa,
 )
+from sglang.srt.configs.deepseek_v4 import resolve_swiglu_limits
 from sglang.srt.distributed import divide
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
@@ -313,6 +314,7 @@ class DeepseekV2MLP(nn.Module):
         forward_batch=None,
         gemm_output_zero_allocator: BumpAllocator = None,
         gateup_pre_quant: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        skip_all_reduce: bool = False,
     ):
         if (self.tp_size == 1) and x.shape[0] == 0:
             return x
@@ -339,7 +341,9 @@ class DeepseekV2MLP(nn.Module):
                 self.down_proj.input_scale_inv,
                 enable_pdl=True,
             )
-            out, _ = self.down_proj((out_fp4, out_scale))
+            out, _ = self.down_proj(
+                (out_fp4, out_scale), skip_all_reduce=skip_all_reduce
+            )
             return out
 
         if gateup_pre_quant is not None:
@@ -366,7 +370,7 @@ class DeepseekV2MLP(nn.Module):
         # are fp8 (uint8 storage with weight_scale_inv).
         if (
             self.swiglu_limit is not None
-            and not self.down_proj.reduce_results
+            and (not self.down_proj.reduce_results or skip_all_reduce)
             and getattr(self.down_proj, "weight", None) is not None
             and self.down_proj.weight.dtype == torch.uint8
             and hasattr(self.down_proj, "weight_scale_inv")
@@ -456,7 +460,7 @@ class DeepseekV2MLP(nn.Module):
                 silu_and_mul_clamp(gate_up, x, float(self.swiglu_limit))
         else:
             x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
+        x, _ = self.down_proj(x, skip_all_reduce=skip_all_reduce)
         return x
 
 
@@ -587,7 +591,11 @@ class DeepseekV2MoE(nn.Module):
         n_shared_experts = (
             0 if config.n_shared_experts is None else int(config.n_shared_experts)
         )
-        _fusion_disabled = is_shared_experts_fusion_disabled()
+        swiglu_limit, swiglu_limit_shared = resolve_swiglu_limits(config)
+        _fusion_disabled = (
+            is_shared_experts_fusion_disabled()
+            or swiglu_limit_shared != swiglu_limit
+        )
 
         # num_fused_shared_experts drives weight remapping in deepseek_weight_loader:
         # mlp.shared_experts → mlp.experts.256 when > 0.
@@ -674,7 +682,7 @@ class DeepseekV2MoE(nn.Module):
             routing_method_type=getattr(
                 config, "routing_method_type", RoutingMethodType.DeepSeekV3
             ),
-            swiglu_limit=getattr(config, "swiglu_limit", None),
+            swiglu_limit=swiglu_limit,
             prefix=add_prefix("experts", prefix),
         )
 
@@ -770,7 +778,7 @@ class DeepseekV2MoE(nn.Module):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 reduce_results=False,
-                swiglu_limit=getattr(config, "swiglu_limit", None),
+                swiglu_limit=swiglu_limit_shared,
                 prefix=add_prefix("shared_experts", prefix),
                 **(dict(tp_rank=0, tp_size=1) if _shared_expert_use_tp1 else {}),
             )
@@ -3321,6 +3329,13 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
                 "routed experts, so they cannot be fused into the quantized "
                 "routed-expert path."
             )
+        swiglu_limit, swiglu_limit_shared = resolve_swiglu_limits(hf_config)
+        if swiglu_limit_shared != swiglu_limit:
+            return (
+                f"Shared experts use swiglu_limit_shared={swiglu_limit_shared} while "
+                f"routed experts use swiglu_limit={swiglu_limit}, so they cannot be "
+                "fused into a single-threshold FusedMoE kernel."
+            )
         if get_exec().moe.enforce_shared_experts_fusion:
             return None
         if (
@@ -3379,8 +3394,14 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
 
     def determine_num_fused_shared_experts(self):
         # The decision was installed by the loader; this only reads it.
+        swiglu_limit, swiglu_limit_shared = resolve_swiglu_limits(self.config)
         self.num_fused_shared_experts = (
-            0 if is_shared_experts_fusion_disabled() else self.config.n_shared_experts
+            0
+            if (
+                is_shared_experts_fusion_disabled()
+                or swiglu_limit_shared != swiglu_limit
+            )
+            else self.config.n_shared_experts
         )
 
     def get_input_embeddings(self) -> nn.Embedding:

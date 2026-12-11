@@ -926,6 +926,44 @@ def fused_topk_softmax_torch_raw_logits(
     return topk_weights.to(torch.float32), topk_ids.to(torch.int32)
 
 
+def _append_fused_shared_experts_torch(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    num_fused_shared_experts: int,
+    routed_scaling_factor: Optional[float] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Append fused shared-expert IDs ``[N .. N + S)`` and unscaled ``1 / rsf`` weights."""
+    if num_fused_shared_experts <= 0:
+        return topk_weights.to(torch.float32), topk_ids.to(torch.int32)
+    num_tokens = topk_ids.shape[0]
+    shared_ids = (
+        torch.arange(
+            num_experts,
+            num_experts + num_fused_shared_experts,
+            dtype=torch.int32,
+            device=topk_ids.device,
+        )
+        .unsqueeze(0)
+        .expand(num_tokens, -1)
+    )
+    rsf = (
+        float(routed_scaling_factor)
+        if (routed_scaling_factor is not None and routed_scaling_factor != 0)
+        else 1.0
+    )
+    shared_weights = torch.full(
+        (num_tokens, num_fused_shared_experts),
+        1.0 / rsf,
+        dtype=torch.float32,
+        device=topk_weights.device,
+    )
+    return (
+        torch.cat([topk_weights.to(torch.float32), shared_weights], dim=-1),
+        torch.cat([topk_ids.to(torch.int32), shared_ids], dim=-1),
+    )
+
+
 def fused_topk_cpu(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,
@@ -939,6 +977,20 @@ def fused_topk_cpu(
     packed_out: Optional[torch.Tensor] = None,
     num_token_non_padded: Optional[torch.Tensor] = None,
 ):
+    if scoring_func == "softmax" and correction_bias is not None:
+        return fused_topk_gpu(
+            hidden_states=hidden_states,
+            gating_output=gating_output,
+            topk=topk,
+            renormalize=renormalize,
+            correction_bias=correction_bias,
+            scoring_func=scoring_func,
+            routed_scaling_factor=routed_scaling_factor,
+            apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+            num_fused_shared_experts=num_fused_shared_experts,
+            packed_out=packed_out,
+            num_token_non_padded=num_token_non_padded,
+        )
     if num_fused_shared_experts != 0:
         raise ValueError(
             f"num_fused_shared_experts must be 0 for CPU fused topk, got: {num_fused_shared_experts}"
@@ -1022,15 +1074,29 @@ def fused_topk(
     if scoring_func == "softmax":
         if correction_bias is not None:
             # Biased softmax routing (noaux_tc): bias ranks experts after softmax,
-            # while topk_weights remain bias-free.
+            # while topk_weights remain bias-free. When shared experts are fused
+            # into the same MoE kernel, select `topk - num_fused_shared_experts`
+            # routed experts first and append the fused shared expert slot(s).
+            routed_topk = topk - num_fused_shared_experts
+            assert routed_topk > 0, (
+                f"topk ({topk}) must exceed num_fused_shared_experts ({num_fused_shared_experts})"
+            )
             topk_weights, topk_ids = fused_topk_torch_native(
                 hidden_states,
                 gating_output.float(),
-                topk,
+                routed_topk,
                 renormalize,
                 correction_bias=correction_bias.float(),
                 scoring_func="softmax",
             )
+            if num_fused_shared_experts > 0:
+                topk_weights, topk_ids = _append_fused_shared_experts_torch(
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    num_experts=gating_output.shape[-1],
+                    num_fused_shared_experts=num_fused_shared_experts,
+                    routed_scaling_factor=routed_scaling_factor,
+                )
             if (
                 apply_routed_scaling_factor_on_output
                 and routed_scaling_factor is not None
@@ -2135,6 +2201,8 @@ def biased_grouped_topk_cpu(
     )
 
 
+fused_topk_gpu = fused_topk
+
 if _is_cpu and _is_cpu_amx_available:
     biased_grouped_topk = biased_grouped_topk_cpu
     grouped_topk = grouped_topk_cpu
@@ -2610,15 +2678,31 @@ def select_experts(
             "num_token_non_padded is not yet supported in fused_topk_native"
         )
         assert expert_location_dispatch_info is None
-        assert not apply_routed_scaling_factor_on_output, "Not implemented"
         topk_weights, topk_ids = fused_topk_native(
             hidden_states=hidden_states,
             gating_output=router_logits,
-            topk=num_routed_topk if _use_aiter else top_k,
+            topk=(
+                num_routed_topk
+                if (_use_aiter or num_fused_shared_experts_for_gate > 0)
+                else top_k
+            ),
             renormalize=renormalize,
             correction_bias=correction_bias,
             scoring_func=scoring_func,
         )
+        if num_fused_shared_experts_for_gate > 0:
+            topk_weights, topk_ids = _append_fused_shared_experts_torch(
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                num_experts=router_logits.shape[-1],
+                num_fused_shared_experts=num_fused_shared_experts_for_gate,
+                routed_scaling_factor=routed_scaling_factor,
+            )
+        if (
+            apply_routed_scaling_factor_on_output
+            and routed_scaling_factor is not None
+        ):
+            topk_weights = topk_weights * routed_scaling_factor
     elif custom_routing_function is None:
         if scoring_func not in ("sqrtsoftplus", "sigmoid") and not (
             scoring_func == "softmax" and correction_bias is not None

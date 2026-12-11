@@ -1237,27 +1237,11 @@ class ModelConfig:
             or "DeepseekV4ForCausalLMNextN" in self.hf_config.architectures
             or "DeepseekV4ForCausalLMDSpark" in self.hf_config.architectures
         ):
-            # Populate V4 defaults when loaded via trust_remote_code custom config
-            # (e.g. DModelDeepSeekV4FlashConfig for n266).
-            for attr, default in (
-                ("hc_residual_mode", "manifold"),
-                ("hc_pre_from_prev_sublayer", False),
-                ("q_head_norm", True),
-                ("kv_source_layer_ids", ()),
-                ("index_source_layer_ids", ()),
-                ("n_group", 1),
-                ("topk_group", 1),
-                (
-                    "first_k_dense_replace",
-                    getattr(self.hf_config, "n_dense_layers", 0),
-                ),
-                (
-                    "router_fp32",
-                    getattr(self.hf_config, "dmodel_router_dtype", None) == "float32",
-                ),
-            ):
-                if not hasattr(self.hf_config, attr):
-                    setattr(self.hf_config, attr, default)
+            from sglang.srt.utils.hf_transformers.common import (
+                normalize_deepseek_v4_hf_config,
+            )
+
+            normalize_deepseek_v4_hf_config(self.hf_config)
             self.qk_rope_head_dim = self.hf_config.qk_rope_head_dim
             self.qk_nope_head_dim = self.hf_config.head_dim - self.qk_rope_head_dim
             self.window_size = self.hf_config.sliding_window

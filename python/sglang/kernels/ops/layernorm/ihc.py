@@ -54,7 +54,7 @@ def _n266_ihc_pre_tiled_stage1(
             mask=n_mask[:, None] & k_mask[None, :],
             other=0.0,
         ).to(tl.float32)
-        acc = tl.dot(x_tile, tl.trans(w_tile), acc, input_precision="tf32")
+        acc = tl.dot(x_tile, tl.trans(w_tile), acc, input_precision="ieee")
         sumsq += tl.sum(x_tile * x_tile, axis=1)
 
     base = part_ptr + (row_offs * NSPLIT + pid_s) * PART_STRIDE
@@ -131,6 +131,7 @@ def fused_n266_ihc_pre(
             BLOCK_K=BLOCK_K,
             PART_STRIDE=part_stride,
             num_warps=4,
+            enable_fp_fusion=False,
         )
 
     _hy4_ihc_pre_stage2[(T, triton.cdiv(hidden_size, BLOCK_D))](

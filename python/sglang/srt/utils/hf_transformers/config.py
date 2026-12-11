@@ -42,6 +42,8 @@ from .common import (
     check_gguf_file,
     get_hf_text_config,
     gguf_sidecar_dir,
+    is_deepseek_v4_family_config,
+    normalize_deepseek_v4_hf_config,
     resolve_runai_obj_uri,
 )
 from .gguf_native import build_gguf_config, has_native_gguf_support
@@ -342,5 +344,8 @@ def get_config(
                 "there instead."
             )
         _set_architectures(config, MODEL_FOR_CAUSAL_LM_MAPPING_NAMES[config.model_type])
+
+    if is_deepseek_v4_family_config(config):
+        normalize_deepseek_v4_hf_config(config)
 
     return config

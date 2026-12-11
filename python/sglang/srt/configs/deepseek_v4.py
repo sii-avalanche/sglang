@@ -1,7 +1,7 @@
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from transformers import PretrainedConfig
 
@@ -138,3 +138,27 @@ class DeepSeekV4Config(PretrainedConfig):
     hc_sinkhorn_iters: int = 20
     hc_eps: float = 1e-6
     swiglu_limit: Optional[float] = None
+    # NOTE: Intentionally omit a class-level `swiglu_limit_shared = None` default on
+    # `PretrainedConfig` subclasses so `hasattr(config, "swiglu_limit_shared")`
+    # distinguishes `"swiglu_limit_shared": null` (explicitly unclamped shared
+    # experts) from configs like N266 that omit `"swiglu_limit_shared"` (where
+    # shared experts inherit `swiglu_limit`).
+
+
+def resolve_swiglu_limits(
+    config: Any,
+) -> Tuple[Optional[float], Optional[float]]:
+    """Resolve ``(swiglu_limit, swiglu_limit_shared)`` from a model config.
+
+    When ``swiglu_limit_shared`` is omitted (e.g. N266 ``config.json`` with
+    ``"swiglu_limit": 10.0``), shared experts inherit ``swiglu_limit``. When
+    ``"swiglu_limit_shared": null`` (or an explicit float) is present in the
+    config, that explicit value is respected independently of ``swiglu_limit``.
+    """
+    swiglu_limit = getattr(config, "swiglu_limit", None)
+    swiglu_limit_shared = (
+        config.swiglu_limit_shared
+        if hasattr(config, "swiglu_limit_shared")
+        else swiglu_limit
+    )
+    return swiglu_limit, swiglu_limit_shared

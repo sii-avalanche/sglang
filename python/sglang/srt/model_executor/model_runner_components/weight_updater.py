@@ -303,23 +303,46 @@ class WeightUpdater:
         model = self.get_model()
         if hasattr(model, "begin_weight_update_session"):
             model.begin_weight_update_session()
-        DefaultModelLoader.restore_weights_before_loading(
-            model, torch.device(self.device)
-        )
-        if torch.cuda.is_available() and str(self.device).startswith("cuda"):
-            torch.cuda.synchronize(self.device)
+        try:
+            DefaultModelLoader.restore_weights_before_loading(
+                model, torch.device(self.device)
+            )
+            if torch.cuda.is_available() and str(self.device).startswith("cuda"):
+                torch.cuda.synchronize(self.device)
+        except Exception:
+            if hasattr(model, "reset_weight_update_session"):
+                model.reset_weight_update_session()
+            elif hasattr(model, "_weight_update_session_loaded_params"):
+                model._weight_update_session_loaded_params = None
+            raise
 
-    def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> None:
+    def end_weight_update(
+        self: WeightUpdater, *, run_post_load: bool, abort: bool = False
+    ) -> None:
         model = self.get_model()
-        if run_post_load:
-            post_load_weights(model)
-        DefaultModelLoader.postprocess_weights(
-            model, torch.device(self.device)
+        deferred_post_load = bool(
+            getattr(model, "_weight_update_session_deferred_post_load", False)
         )
-        if hasattr(model, "finalize_weight_update_session"):
-            model.finalize_weight_update_session()
-        if torch.cuda.is_available() and str(self.device).startswith("cuda"):
-            torch.cuda.synchronize(self.device)
+        try:
+            try:
+                if hasattr(model, "finalize_weight_update_session"):
+                    try:
+                        model.finalize_weight_update_session(abort=abort)
+                    except TypeError:
+                        model.finalize_weight_update_session()
+                if run_post_load and not deferred_post_load:
+                    post_load_weights(model)
+            finally:
+                DefaultModelLoader.postprocess_weights(
+                    model, torch.device(self.device)
+                )
+        finally:
+            if hasattr(model, "reset_weight_update_session"):
+                model.reset_weight_update_session()
+            elif hasattr(model, "_weight_update_session_loaded_params"):
+                model._weight_update_session_loaded_params = None
+            if torch.cuda.is_available() and str(self.device).startswith("cuda"):
+                torch.cuda.synchronize(self.device)
 
     def load_weights_from_distributed(
         self: WeightUpdater, named_tensors: List[Tuple[str, torch.Tensor]]

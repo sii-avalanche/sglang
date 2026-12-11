@@ -422,19 +422,32 @@ class SchedulerWeightUpdaterManager:
                 success=False,
                 message="no weight-update session is open; call begin_weight_update() first",
             )
-        if self._session.sync_base:
-            run_post_load = not self._session.loaded_weights
-            for _, runner in self._select_runners(self._session.selector):
-                runner.weight_updater.end_weight_update(run_post_load=run_post_load)
-        if recv_req.abort:
-            self._lora_stash = {}
-            success, message = True, "Aborted: streamed adapters discarded"
-        else:
-            success, message = self._apply_lora_stash(recv_req.expected_lora_checksums)
-        pending_version = self._session.pending_version
-        self._session = None
+        session = self._session
+        success, message = True, "Success"
+        try:
+            if session.sync_base:
+                run_post_load = not session.loaded_weights
+                for _, runner in self._select_runners(session.selector):
+                    try:
+                        runner.weight_updater.end_weight_update(
+                            run_post_load=run_post_load, abort=recv_req.abort
+                        )
+                    except Exception as e:
+                        logger.error(f"end_weight_update failed: {e}")
+                        if success:
+                            success, message = False, str(e)
+            if recv_req.abort:
+                self._lora_stash = {}
+                if success:
+                    message = "Aborted: streamed adapters discarded"
+            elif success:
+                success, message = self._apply_lora_stash(
+                    recv_req.expected_lora_checksums
+                )
+        finally:
+            self._session = None
         if success and not recv_req.abort:
-            self.record_weight_version_after_update(pending_version)
+            self.record_weight_version_after_update(session.pending_version)
         torch.distributed.barrier(group=self.tp_cpu_group)
         return EndWeightUpdateReqOutput(success=success, message=message)
 
