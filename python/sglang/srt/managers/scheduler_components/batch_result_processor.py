@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import (
@@ -187,7 +186,7 @@ class SchedulerBatchResultProcessor:
         seqlen = len(req.origin_input_ids) + len(req.output_ids_through_stop)
         if not 0 <= req.indexer_topk_start_len <= len(req.origin_input_ids):
             raise ValueError("indexer_topk_start_len outside request prompt")
-        root = os.environ.get("SGLANG_INDEXER_REPLAY_DIR")
+        root = envs.SGLANG_INDEXER_REPLAY_DIR.get()
         if root:
             from sglang.srt.state_capturer.indexer_store import write_indexer_selection
 

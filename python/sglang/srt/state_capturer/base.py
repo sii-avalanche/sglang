@@ -1,11 +1,11 @@
 import dataclasses
 import logging
 import mmap
-import os
 from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
@@ -70,7 +70,7 @@ class BaseHostCache:
         # Indexer selections arrive in CPU staging tensors. The final scatter
         # needs ordinary host memory, even when the staging transfer uses DMA.
         # Map zero-filled pages on demand for the full virtual KV address space.
-        self.pageable = name == "indexer_topk" and bool(os.getenv("SGLANG_INDEXER_REPLAY_DIR"))
+        self.pageable = name == "indexer_topk" and bool(envs.SGLANG_INDEXER_REPLAY_DIR.get())
         if self.pageable:
             storage = mmap.mmap(-1, num_tokens * num_layers * topk_size * 4)
             self.buffer = torch.frombuffer(storage, dtype=torch.int32).view(shape)
