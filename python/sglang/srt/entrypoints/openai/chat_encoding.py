@@ -27,6 +27,8 @@ def _detect_dsv4_reasoning_effort_profile(
     encoder_path = Path(model_path) / _DSV4_REASONING_EFFORT_ENCODER
     try:
         if not encoder_path.is_file():
+            if Path(model_path).exists():
+                return None
             from huggingface_hub import hf_hub_download
 
             encoder_path = Path(

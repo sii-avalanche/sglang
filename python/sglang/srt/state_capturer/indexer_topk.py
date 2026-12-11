@@ -5,7 +5,7 @@ import numpy as np
 import pybase64
 import torch
 
-from sglang.srt.configs.model_config import ModelConfig, get_num_indexer_layers
+from sglang.srt.configs.model_config import ModelConfig, get_num_indexer_layers, is_deepseek_v4
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -28,9 +28,6 @@ class IndexerTopkCapturer(BaseTopkCapturer):
     ):
         self.num_indexer_layers = num_indexer_layers
         self.index_topk = index_topk
-
-        attn_tp_size = get_parallel().attn_tp_size
-        assert attn_tp_size == 1, "IndexerTopkCapturer now only supports DP attention"
 
         # DP-attention capture is per-rank-local: each rank writes [:local_batch, ...]
         # to its own device_cache, so the buffer only needs to fit one rank's batch.
@@ -107,6 +104,12 @@ def create_indexer_capturer(
         return None
 
     hf_text_config = model_config.hf_text_config
+    if enable and get_parallel().attn_tp_size > 1:
+        # DSv4 C4 computes request-local picks for all local queries on each TP rank.
+        if not is_deepseek_v4(hf_text_config) or get_parallel().attn_cp_size != 1:
+            raise ValueError("TP indexer capture requires replicated DSv4 C4 indices")
+        if get_parallel().attn_tp_rank != 0:
+            return None
     num_indexer_layers = get_num_indexer_layers(hf_text_config)
     index_topk = getattr(hf_text_config, "index_topk", 0)
     return _create_indexer_capturer_raw(

@@ -461,7 +461,10 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             [item.numpy().tobytes() if item is not None else None for item in recv_obj.routed_experts]
             if recv_obj.routed_experts is not None else None
         )
-        indexer_topk = self._b64_encode_per_request(recv_obj.indexer_topk)
+        indexer_topk = (
+            [item.numpy().tobytes() if isinstance(item, torch.Tensor) else item for item in recv_obj.indexer_topk]
+            if recv_obj.indexer_topk is not None else None
+        )
         return BatchStrOutput(
             rids=recv_obj.rids,
             http_worker_ipcs=recv_obj.http_worker_ipcs,

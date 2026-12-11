@@ -1020,6 +1020,23 @@ def fused_topk(
     topk_ids = torch.empty(M, topk, dtype=torch.int32, device=hidden_states.device)
 
     if scoring_func == "softmax":
+        if correction_bias is not None:
+            # Biased softmax routing (noaux_tc): bias ranks experts after softmax,
+            # while topk_weights remain bias-free.
+            topk_weights, topk_ids = fused_topk_torch_native(
+                hidden_states,
+                gating_output.float(),
+                topk,
+                renormalize,
+                correction_bias=correction_bias.float(),
+                scoring_func="softmax",
+            )
+            if (
+                apply_routed_scaling_factor_on_output
+                and routed_scaling_factor is not None
+            ):
+                topk_weights = topk_weights * routed_scaling_factor
+            return topk_weights.to(torch.float32), topk_ids.to(torch.int32)
         use_rocm_triton = _use_rocm_triton_softmax_topk(
             hidden_states,
             gating_output,
@@ -2603,7 +2620,9 @@ def select_experts(
             scoring_func=scoring_func,
         )
     elif custom_routing_function is None:
-        if scoring_func not in ("sqrtsoftplus", "sigmoid"):
+        if scoring_func not in ("sqrtsoftplus", "sigmoid") and not (
+            scoring_func == "softmax" and correction_bias is not None
+        ):
             assert not apply_routed_scaling_factor_on_output, "Not implemented"
 
         # The JIT route depends on GPU-only topk_sigmoid/topk_softmax imports

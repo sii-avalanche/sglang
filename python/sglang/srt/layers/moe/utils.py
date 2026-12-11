@@ -383,11 +383,15 @@ def get_deepep_output_dtype(self) -> DispatcherOutputDtype:
     ):
         return DispatcherOutputDtype.BF16
 
-    # 6. Default on NPU → BF16
+    # 6. Unquantized BF16 MoE experts require BF16 dispatch
+    if self.quant_config is None:
+        return DispatcherOutputDtype.BF16
+
+    # 7. Default on NPU → BF16
     if _is_npu:
         return DispatcherOutputDtype.BF16
 
-    # 7. Default → FP8
+    # 8. Default → FP8
     return DispatcherOutputDtype.FP8
 
 
