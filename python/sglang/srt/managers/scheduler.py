@@ -2798,6 +2798,7 @@ class Scheduler(
                 return_routed_experts=recv_req.return_routed_experts,
                 routed_experts_start_len=recv_req.routed_experts_start_len,
                 return_indexer_topk=recv_req.return_indexer_topk,
+                indexer_topk_start_len=recv_req.indexer_topk_start_len,
                 eos_token_ids=self.model_config.hf_eos_token_id,
                 bootstrap_host=recv_req.bootstrap_host,
                 bootstrap_port=recv_req.bootstrap_port,
@@ -3085,6 +3086,15 @@ class Scheduler(
             )
             req.logprob_start_len = -1
             req.set_finish_with_abort(error_msg)
+            self._add_request_to_queue(req)
+            return
+
+        if recv_req.return_indexer_topk and not 0 <= recv_req.indexer_topk_start_len <= len(req.origin_input_ids):
+            req.return_indexer_topk = False
+            req.set_finish_with_abort(
+                f"indexer_topk_start_len={recv_req.indexer_topk_start_len} outside "
+                f"the prompt of {len(req.origin_input_ids)} tokens"
+            )
             self._add_request_to_queue(req)
             return
 

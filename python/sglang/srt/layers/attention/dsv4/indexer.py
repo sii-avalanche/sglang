@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -76,6 +77,33 @@ IndexerQuery: TypeAlias = Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
 
 
 _arange_cache = {}
+_INT32_MAX = 2147483647
+
+
+def _is_sort_dsv4_indexer_topk_enabled() -> bool:
+    val = os.environ.get("SGLANG_DSV4_SORT_INDEXER_TOPK", "0").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
+def sort_dsv4_indexer_topk_inplace(
+    raw_indices: torch.Tensor,
+    page_indices: torch.Tensor,
+) -> None:
+    """Sort DSV4 C4 selected slots in ascending request-local logical order in-place.
+
+    Valid logical indices (`>= 0`) are ordered strictly ascending while `-1` padding
+    slots remain at the tail. Both `raw_indices` and `page_indices` are permuted
+    in-place with the exact same row-wise permutation so static CUDA Graph buffer
+    addresses and logical-to-physical KV slot correspondence are preserved 1-to-1.
+    """
+    if raw_indices.numel() == 0:
+        return
+    sort_keys = torch.where(raw_indices < 0, _INT32_MAX, raw_indices)
+    perm = torch.argsort(sort_keys, dim=-1, stable=True)
+    sorted_raw = torch.gather(raw_indices, dim=-1, index=perm)
+    sorted_pages = torch.gather(page_indices, dim=-1, index=perm)
+    raw_indices.copy_(sorted_raw)
+    page_indices.copy_(sorted_pages)
 
 
 def fp8_paged_mqa_logits_torch(
@@ -892,6 +920,7 @@ class C4IndexerBackendMixin:
 
         indexer_capturer = get_global_indexer_capturer()
         capture_enabled = indexer_capturer is not None
+        sort_topk_enabled = _is_sort_dsv4_indexer_topk_enabled()
 
         hisparse_coordinator = self.hisparse_coordinator
         hisparse_decode = (
@@ -900,9 +929,17 @@ class C4IndexerBackendMixin:
 
         raw_indices = None
         if core_metadata.c4_sparse_raw_indices is not None:
-            raw_indices = core_metadata.c4_sparse_raw_indices
-        elif capture_enabled:
-            raw_indices = torch.empty_like(c4_sparse_page_indices)
+            raw_indices = (
+                match_num_queries(core_metadata.c4_sparse_raw_indices, value=-1)
+                if sort_topk_enabled
+                else core_metadata.c4_sparse_raw_indices
+            )
+        elif capture_enabled or sort_topk_enabled:
+            raw_indices = (
+                torch.full_like(c4_sparse_page_indices, -1)
+                if sort_topk_enabled
+                else torch.empty_like(c4_sparse_page_indices)
+            )
         elif hisparse_decode:
             raw_indices = hisparse_coordinator.raw_indices_buffer[
                 : c4_sparse_page_indices.size(0)
@@ -1079,6 +1116,9 @@ class C4IndexerBackendMixin:
                     )
             else:
                 run_paged_indexer(all_rows, deep_gemm_metadata)
+
+        if sort_topk_enabled and raw_indices is not None:
+            sort_dsv4_indexer_topk_inplace(raw_indices, c4_sparse_page_indices)
 
         if hisparse_coordinator is not None:
             if hisparse_decode:
