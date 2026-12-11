@@ -36,7 +36,7 @@ def try_detect_fp4_experts(model_path: str) -> Optional[bool]:
         return None
     if dtype in ("U8", "I8", "F4"):
         return True
-    if dtype == "F8_E4M3":
+    if dtype in ("F8_E4M3", "BF16", "F16", "F32"):
         return False
     logger.warning(
         "Unexpected routed-expert safetensors dtype=%s for DeepSeek V4", dtype
@@ -132,7 +132,9 @@ class DeepSeekV4Config(PretrainedConfig):
 
     n_hash_layers: int = 3
     hc_mult: int = 4
+    hc_residual_mode: str = "manifold"
     hc_pre_from_prev_sublayer: bool = False
     q_head_norm: bool = True
     hc_sinkhorn_iters: int = 20
     hc_eps: float = 1e-6
+    swiglu_limit: Optional[float] = None

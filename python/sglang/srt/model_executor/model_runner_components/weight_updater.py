@@ -298,16 +298,29 @@ class WeightUpdater:
         return bucket.reconstruct_tensors()
 
     def begin_weight_update(self: WeightUpdater) -> None:
+        if torch.cuda.is_available() and str(self.device).startswith("cuda"):
+            torch.cuda.synchronize(self.device)
+        model = self.get_model()
+        model._weight_update_session_loaded_params = set()
         DefaultModelLoader.restore_weights_before_loading(
-            self.get_model(), torch.device(self.device)
+            model, torch.device(self.device)
         )
+        if torch.cuda.is_available() and str(self.device).startswith("cuda"):
+            torch.cuda.synchronize(self.device)
 
     def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> None:
+        model = self.get_model()
         if run_post_load:
-            post_load_weights(self.get_model())
+            post_load_weights(model)
         DefaultModelLoader.postprocess_weights(
-            self.get_model(), torch.device(self.device)
+            model, torch.device(self.device)
         )
+        if hasattr(model, "finalize_weight_update_session"):
+            model.finalize_weight_update_session()
+        else:
+            model._weight_update_session_loaded_params = None
+        if torch.cuda.is_available() and str(self.device).startswith("cuda"):
+            torch.cuda.synchronize(self.device)
 
     def load_weights_from_distributed(
         self: WeightUpdater, named_tensors: List[Tuple[str, torch.Tensor]]

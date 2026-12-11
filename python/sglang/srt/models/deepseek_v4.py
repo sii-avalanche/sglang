@@ -269,10 +269,17 @@ _FP8_WO_A_UE8M0 = _FP8_WO_A_GEMM and DEEPGEMM_SCALE_UE8M0
 def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
     """The fp8 wo_a absorb GEMM (DeepGEMM fp8_einsum, aiter mxscale) takes 128x128
     block scales only; any other layout dequantizes wo_a to bf16 at load."""
+    from sglang.srt.layers.quantization.utils import is_layer_skipped
+
     return (
         _FP8_WO_A_GEMM
         and isinstance(quant_config, Fp8Config)
         and quant_config.weight_block_size == [128, 128]
+        and not is_layer_skipped(
+            "model.layers.0.self_attn.wo_a",
+            quant_config.ignored_layers,
+            fused_mapping=quant_config.packed_modules_mapping,
+        )
     )
 
 
@@ -551,20 +558,48 @@ def _fused_rmsnorm_fp8_quant(hidden_states, weight, eps):
     return x_quant, x_bf16
 
 
+def _is_identity_hc(config: Any) -> bool:
+    return getattr(config, "hc_residual_mode", "manifold") == "identity"
+
+
+def _resolve_dsv4_rope_config(
+    config: Any,
+) -> Tuple[float, Optional[Dict[str, Any]]]:
+    """Return ``(main_rope_theta, compress_rope_scaling)`` for V4 attention.
+
+    Supports both flat DeepSeek-V4 ``rope_scaling`` dicts and nested
+    DModel/N266 dicts of the form ``{"main": {...}, "compress": {...}}``.
+    """
+    rope_theta, rope_scaling = get_rope_config(config)
+    if isinstance(rope_scaling, dict) and isinstance(
+        rope_scaling.get("compress"), dict
+    ):
+        main_cfg = rope_scaling.get("main")
+        if isinstance(main_cfg, dict) and "rope_theta" in main_cfg:
+            rope_theta = main_cfg["rope_theta"]
+        rope_scaling = rope_scaling["compress"]
+    return rope_theta, (dict(rope_scaling) if rope_scaling else None)
+
+
 def make_hc_mixing_params(
-    hc_mult: int, hidden_size: int
+    hc_mult: int, hidden_size: int, residual_mode: str = "manifold"
 ) -> Tuple[
     nn.Parameter, nn.Parameter, nn.Parameter, nn.Parameter, nn.Parameter, nn.Parameter
 ]:
-    mix_hc = (2 + hc_mult) * hc_mult
+    if residual_mode == "identity":
+        mix_hc = 2 * hc_mult
+        scale_dim = 2
+    else:
+        mix_hc = (2 + hc_mult) * hc_mult
+        scale_dim = 3
     hc_dim = hc_mult * hidden_size
     return (
         nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32)),
         nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32)),
         nn.Parameter(torch.empty(mix_hc, dtype=torch.float32)),
         nn.Parameter(torch.empty(mix_hc, dtype=torch.float32)),
-        nn.Parameter(torch.empty(3, dtype=torch.float32)),
-        nn.Parameter(torch.empty(3, dtype=torch.float32)),
+        nn.Parameter(torch.empty(scale_dim, dtype=torch.float32)),
+        nn.Parameter(torch.empty(scale_dim, dtype=torch.float32)),
     )
 
 
@@ -784,7 +819,7 @@ class MqaAttentionBase(nn.Module):
         self.o_lora_rank = config.o_lora_rank
         self.eps = config.rms_norm_eps
         self.softmax_scale = self.head_dim**-0.5
-        self.q_head_norm = config.q_head_norm
+        self.q_head_norm = getattr(config, "q_head_norm", True)
 
         self.compress_ratio: int = (
             compress_ratio
@@ -916,8 +951,8 @@ class MqaAttentionBase(nn.Module):
 
         from sglang.kernels.ops.attention.deepseek_v4_rope import precompute_freqs_cis
 
-        rope_theta, rope_scaling = get_rope_config(config)
-        self.rope_scaling = dict(rope_scaling) if rope_scaling else None
+        rope_theta, rope_scaling = _resolve_dsv4_rope_config(config)
+        self.rope_scaling = rope_scaling
         scaling = self.rope_scaling or {}
 
         # RoPE is selected at layer granularity in the reference model. Pure
@@ -2653,18 +2688,40 @@ class DeepseekV4DecoderLayer(nn.Module):
             )
             else None
         )
-        self.mlp = deepseek_v2.DeepseekV2MoE(
-            config=config,
-            quant_config=moe_quant_config_override or quant_config,
-            prefix=add_prefix("mlp", prefix),
-            layer_id=self.layer_id,
-            alt_stream=moe_alt_stream,
-            routed_quant_stream=moe_routed_quant_stream,
-            is_nextn=is_nextn,
-            is_deepseek_v4=True,
-            vl_correction_bias=config.model_type == "deepseek_v41"
-            and config.vision_n_layers > 0,
+        first_k_dense_replace = getattr(
+            config, "first_k_dense_replace", getattr(config, "n_dense_layers", 0)
         )
+        self.is_layer_sparse = is_nextn or (layer_id >= first_k_dense_replace)
+        if self.is_layer_sparse:
+            self.mlp = deepseek_v2.DeepseekV2MoE(
+                config=config,
+                quant_config=moe_quant_config_override or quant_config,
+                prefix=add_prefix("mlp", prefix),
+                layer_id=self.layer_id,
+                alt_stream=moe_alt_stream,
+                routed_quant_stream=moe_routed_quant_stream,
+                is_nextn=is_nextn,
+                is_deepseek_v4=True,
+                vl_correction_bias=config.model_type == "deepseek_v41"
+                and getattr(config, "vision_n_layers", 0) > 0,
+            )
+        else:
+            from sglang.srt.layers.layer_boundary import enable_moe_dense_fully_dp
+
+            if enable_moe_dense_fully_dp():
+                mlp_tp_rank, mlp_tp_size = 0, 1
+            else:
+                mlp_tp_rank, mlp_tp_size = None, None
+            self.mlp = deepseek_v2.DeepseekV2MLP(
+                hidden_size=config.hidden_size,
+                intermediate_size=config.intermediate_size,
+                hidden_act=config.hidden_act,
+                quant_config=quant_config,
+                prefix=add_prefix("mlp", prefix),
+                tp_rank=mlp_tp_rank,
+                tp_size=mlp_tp_size,
+                swiglu_limit=getattr(config, "swiglu_limit", None),
+            )
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
@@ -2672,6 +2729,8 @@ class DeepseekV4DecoderLayer(nn.Module):
         )
 
         self.hc_mult = hc_mult = config.hc_mult
+        self.hc_residual_mode = getattr(config, "hc_residual_mode", "manifold")
+        self.is_identity_hc = self.hc_residual_mode == "identity"
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
         self.hc_eps = config.hc_eps
         (
@@ -2681,14 +2740,24 @@ class DeepseekV4DecoderLayer(nn.Module):
             self.hc_ffn_base,
             self.hc_attn_scale,
             self.hc_ffn_scale,
-        ) = make_hc_mixing_params(hc_mult, config.hidden_size)
+        ) = make_hc_mixing_params(
+            hc_mult, config.hidden_size, residual_mode=self.hc_residual_mode
+        )
         self.rms_norm_eps = config.rms_norm_eps
         self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
         self.use_fused_mhc_post_pre = (
-            is_cross_layer_mhc_fusion_enabled() or _is_fused_mhc_post_pre_enabled_xpu()
+            not self.is_identity_hc
+            and (
+                is_cross_layer_mhc_fusion_enabled()
+                or _is_fused_mhc_post_pre_enabled_xpu()
+            )
         )
         # The fused post+pre boundary bakes in the same-sublayer pre-mix.
-        self.hc_pre_from_prev_sublayer = config.hc_pre_from_prev_sublayer
+        self.hc_pre_from_prev_sublayer = (
+            False
+            if self.is_identity_hc
+            else getattr(config, "hc_pre_from_prev_sublayer", False)
+        )
         if self.hc_pre_from_prev_sublayer:
             self.use_fused_mhc_post_pre = False
         self.engram = None
@@ -2793,6 +2862,52 @@ class DeepseekV4DecoderLayer(nn.Module):
             return x_flat, mixes
 
         shape, dtype = x.size(), x.dtype
+
+        if self.is_identity_hc:
+            if x.shape[0] == 0:
+                y = torch.empty((0, shape[-1]), dtype=dtype, device=x.device)
+                post = torch.empty(
+                    (0, self.hc_mult), dtype=torch.float32, device=x.device
+                )
+                return y, post, None, False
+
+            if _is_cuda and not _is_hip:
+                from sglang.kernels.ops.layernorm.hy4_ihc import fused_n266_ihc_pre
+
+                y, post = fused_n266_ihc_pre(
+                    x,
+                    hc_fn,
+                    hc_scale,
+                    hc_base,
+                    _MHC_POST_MULT_VALUE,
+                    self.rms_norm_eps,
+                    self.hc_eps,
+                )
+                return y, post, None, False
+
+            @compile_in_capture_mode
+            def ihc_pre_torch_impl(x, hc_fn, hc_scale, hc_base):
+                x_flat = x.flatten(1).float()
+                rsqrt = torch.rsqrt(
+                    x_flat.square().mean(-1, keepdim=True) + self.rms_norm_eps
+                )
+                mixes = F.linear(x_flat, hc_fn.float()) * rsqrt
+                pre = (
+                    torch.sigmoid(
+                        mixes[..., : self.hc_mult] * hc_scale[0].float()
+                        + hc_base[: self.hc_mult].float()
+                    )
+                    + self.hc_eps
+                )
+                post = _MHC_POST_MULT_VALUE * torch.sigmoid(
+                    mixes[..., self.hc_mult :] * hc_scale[1].float()
+                    + hc_base[self.hc_mult :].float()
+                )
+                y = torch.sum(pre.unsqueeze(-1) * x.float(), dim=1).to(dtype)
+                return y, post
+
+            y, post = ihc_pre_torch_impl(x, hc_fn, hc_scale, hc_base)
+            return y, post, None, False
 
         if _is_npu:
             return _get_mhc_ops().npu_hc_pre(
@@ -2936,12 +3051,30 @@ class DeepseekV4DecoderLayer(nn.Module):
         x: torch.Tensor,
         residual: torch.Tensor,
         post: torch.Tensor,
-        comb: torch.Tensor,
+        comb: Optional[torch.Tensor],
     ):
         if x.shape[0] == 0:
             return torch.empty(
                 (0, self.hc_mult, x.shape[-1]), dtype=x.dtype, device=x.device
             )
+
+        if self.is_identity_hc or comb is None:
+            assert residual.shape == (x.shape[0], self.hc_mult, x.shape[-1])
+            assert post.shape == (x.shape[0], self.hc_mult)
+
+            if _is_cuda and not _is_hip:
+                from sglang.kernels.ops.layernorm.hy4_ihc import fused_hy4_ihc_post
+
+                return fused_hy4_ihc_post(x, residual, post.float())
+
+            @compile_in_capture_mode
+            def ihc_post_torch_impl(x, residual, post_mix):
+                return (
+                    residual.float()
+                    + post_mix.float().unsqueeze(-1) * x.float().unsqueeze(1)
+                ).type_as(x)
+
+            return ihc_post_torch_impl(x, residual, post)
 
         if _is_npu:
             if not is_npu_arch35():
@@ -3767,6 +3900,32 @@ class DeepseekV4DecoderLayer(nn.Module):
         input_ids_global: Optional[torch.Tensor],
     ) -> torch.Tensor:
         _use_cp = self.dsa_enable_prefill_cp and dsa_use_prefill_cp(forward_batch)
+        if not self.is_layer_sparse:
+            from sglang.srt.layers.layer_boundary import enable_moe_dense_fully_dp
+
+            if _use_cp:
+                if enable_moe_dense_fully_dp():
+                    return self.mlp(hidden_states, forward_batch)
+                hidden_states = dsa_cp_gather_hidden_states(hidden_states)
+                with torch.no_grad():
+                    orig_reduce = self.mlp.down_proj.reduce_results
+                    self.mlp.down_proj.reduce_results = False
+                    try:
+                        hidden_states = self.mlp(hidden_states, forward_batch)
+                    finally:
+                        self.mlp.down_proj.reduce_results = orig_reduce
+                return dsa_cp_reduce_scatter_hidden_states(hidden_states)
+
+            if get_parallel().attn_dp_size > 1 and not enable_moe_dense_fully_dp():
+                global_hidden = get_global_dp_buffer(get_parallel().tp_group)
+                dp_gather_replicate(global_hidden, hidden_states, forward_batch)
+                global_hidden = self.mlp(global_hidden, forward_batch)
+                local_hidden = get_local_dp_buffer(get_parallel().tp_group)
+                dp_scatter(local_hidden, global_hidden, forward_batch)
+                return local_hidden
+
+            return self.mlp(hidden_states, forward_batch)
+
         _use_tp_moe_gather = (
             not _use_cp
             and get_parallel().attn_dp_size > 1
@@ -4247,12 +4406,17 @@ class DeepseekV4Model(nn.Module):
             if use_stream_pool
             else None
         )
+        hc_pre_from_prev = (
+            False
+            if _is_identity_hc(config)
+            else getattr(config, "hc_pre_from_prev_sublayer", False)
+        )
         # Routed-MoE input pre-quant, separate from the attention/indexer and
         # shared-expert streams.
         self.moe_routed_quant_stream = (
             device_module.Stream()
             if _is_cuda
-            and config.hc_pre_from_prev_sublayer
+            and hc_pre_from_prev
             and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
             else None
         )
@@ -4263,7 +4427,7 @@ class DeepseekV4Model(nn.Module):
             if _is_cuda
             and (get_platform().is_blackwell or get_platform().is_sm90)
             and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
-            and config.hc_pre_from_prev_sublayer
+            and hc_pre_from_prev
             else None
         )
         self.engram_layout = EngramLayout.from_config(config)
@@ -4291,7 +4455,8 @@ class DeepseekV4Model(nn.Module):
         self.hc_eps = config.hc_eps
         self.hc_mult = hc_mult = config.hc_mult
         self.norm_eps = config.rms_norm_eps
-        self.hc_pre_from_prev_sublayer = config.hc_pre_from_prev_sublayer
+        self.is_identity_hc = _is_identity_hc(config)
+        self.hc_pre_from_prev_sublayer = hc_pre_from_prev
         self.hc_head_fn = self.hc_head_base = self.hc_head_scale = None
         if self.pp_group.is_last_rank and not self.hc_pre_from_prev_sublayer:
             (
@@ -4307,13 +4472,17 @@ class DeepseekV4Model(nn.Module):
                 image_token_id=(
                     config.image_token_id
                     if config.model_type == "deepseek_v41"
-                    and config.vision_n_layers > 0
+                    and getattr(config, "vision_n_layers", 0) > 0
                     else None
                 ),
             )
 
         self.use_fused_mhc_post_pre = (
-            is_cross_layer_mhc_fusion_enabled() or _is_fused_mhc_post_pre_enabled_xpu()
+            not self.is_identity_hc
+            and (
+                is_cross_layer_mhc_fusion_enabled()
+                or _is_fused_mhc_post_pre_enabled_xpu()
+            )
         )
 
         self.dspark_layers_to_capture: Optional[List[int]] = None
@@ -4594,6 +4763,10 @@ class DeepseekV4Model(nn.Module):
             and forward_batch.global_forward_mode.is_extend_without_speculative()
             and path_ok
             and self.pp_group.world_size == 1
+            and all(
+                getattr(self.layers[i], "is_layer_sparse", True)
+                for i in range(self.start_layer, self.end_layer)
+            )
         )
 
     def _forward_layers_tbo(
@@ -4925,10 +5098,61 @@ class DeepseekV4ForCausalLM(nn.Module):
         self.start_layer = self.model.start_layer
         self.end_layer = self.model.end_layer
 
+        self.init_unified_loader_mappings()
+
         # update_weights_from_disk/_tensor/_distributed re-enter load_weights
         # mid-serving (RL refit sends many partial batches); the prewarm and
         # its barrier must only run on the first (startup) load.
         self._mhc_prewarmed_at_load = False
+
+    def mutate_weight_preload(self, name: str) -> str:
+        """Remap DModel native names and fused shared experts before ParameterMapper lookup."""
+        name = self.remap_weight_name_to_dpsk_hf_format(
+            name,
+            is_nextn=False,
+            num_hidden_layers=self.config.num_hidden_layers,
+        )
+        if self.num_fused_shared_experts > 0 and "mlp.shared_experts" in name:
+            return name.replace(
+                "mlp.shared_experts",
+                f"mlp.experts.{self.config.n_routed_experts}",
+            )
+        return name
+
+    def custom_scale_remap(self, name: str) -> str:
+        for scale in ["k_scale", "v_scale"]:
+            if scale in name:
+                return name.replace(f"{scale[0]}_proj", "attn_mqa")
+        return name
+
+    def init_unified_loader_mappings(self) -> None:
+        """Populate stacked/expert mappings consumed by ParameterMapper (e.g. P2P RL weight sync)."""
+        self.stacked_params_mapping = list(DEEPSEEK_V4_STACKED_PARAMS_MAPPING)
+        self.stacked_params_mapping.extend(
+            [
+                (".compressor.wkv_gate.", ".compressor.wkv.", 0),
+                (".compressor.wkv_gate.", ".compressor.wgate.", 1),
+            ]
+        )
+        if envs.SGLANG_OPT_FUSE_WQA_WKV.get():
+            self.stacked_params_mapping.extend(
+                [
+                    (".self_attn.wqkv_a.", ".self_attn.wq_a.", 0),
+                    (".self_attn.wqkv_a.", ".self_attn.wkv.", 1),
+                ]
+            )
+        self.expert_params_mapping = FusedMoE.make_expert_params_mapping(
+            ckpt_gate_proj_name="gate_proj",
+            ckpt_down_proj_name="down_proj",
+            ckpt_up_proj_name="up_proj",
+            num_experts=self.config.n_routed_experts + self.num_fused_shared_experts,
+        )
+        if is_wint4afp8_or_wint4a16_config(self.quant_config):
+            self.expert_params_mapping += (
+                FusedMoE.make_expert_input_scale_params_mapping(
+                    num_experts=self.config.n_routed_experts
+                )
+            )
 
     @torch.inference_mode()
     def wants_prefill_autotune(self) -> bool:
@@ -5319,7 +5543,7 @@ class DeepseekV4ForCausalLM(nn.Module):
             (m for m in self.model.layers if isinstance(m, DeepseekV4DecoderLayer)),
             None,
         )
-        if layer is None:
+        if layer is None or layer.is_identity_hc:
             return
 
         from sglang.kernels.ops.layernorm.mhc import mhc_post, prewarm_mhc_pre
@@ -5731,8 +5955,32 @@ class DeepseekV4ForCausalLM(nn.Module):
                 "Skipped checkpoint tensors not wired yet: "
                 + ", ".join(f"{k}={v}" for k, v in sorted(skipped_by_group.items())),
             )
-        unloaded_params = params_dict.keys() - loaded_params
+        expected_params = self._get_expected_checkpoint_params(
+            params_dict.keys(), is_nextn=is_nextn
+        )
+        session_loaded = getattr(self, "_weight_update_session_loaded_params", None)
+        if session_loaded is not None:
+            session_loaded.update(loaded_params)
+        else:
+            unloaded_params = expected_params - loaded_params
+            if unloaded_params:
+                logger.warning(
+                    "Some weights are not initialized from checkpoints: "
+                    f"count={len(unloaded_params)}. "
+                    "Ignore this message for RL weight update."
+                )
 
+        self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
+
+        if not is_nextn:
+            for i, layer in enumerate(self.model.layers):
+                if getattr(layer, "engram", None) is not None:
+                    layer.engram.embed.finish_load(label=f"layer {i}")
+            self._prewarm_mhc_kernels()
+
+    def _get_expected_checkpoint_params(
+        self, param_keys, *, is_nextn: bool = False
+    ) -> set[str]:
         skipped_checking_patterns = [
             "attn_mqa.k_scale",
             "attn_mqa.v_scale",
@@ -5745,28 +5993,45 @@ class DeepseekV4ForCausalLM(nn.Module):
             skipped_checking_patterns.extend(["lm_head", "hc_head_"])
         if is_nextn:
             skipped_checking_patterns.extend(["lm_head", "embed_tokens"])
-        unloaded_params = {
+        return {
             p
-            for p in unloaded_params
+            for p in param_keys
             if all(
                 skipped_checking_pattern not in p
                 for skipped_checking_pattern in skipped_checking_patterns
             )
         }
-        if unloaded_params:
-            logger.warning(
-                "Some weights are not initialized from checkpoints: "
-                f"count={len(unloaded_params)}. "
-                "Ignore this message for RL weight update."
-            )
 
-        self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
-
-        if not is_nextn:
-            for i, layer in enumerate(self.model.layers):
-                if getattr(layer, "engram", None) is not None:
-                    layer.engram.embed.finish_load(label=f"layer {i}")
-            self._prewarm_mhc_kernels()
+    def finalize_weight_update_session(self, *, is_nextn: bool = False) -> dict:
+        session_loaded = getattr(self, "_weight_update_session_loaded_params", None)
+        if session_loaded is None:
+            return {}
+        if len(session_loaded) == 0:
+            # Direct RDMA P2P updates write into registered GPU parameter addresses
+            # without invoking `load_weights()` on the receiver; sender-side
+            # `UpdateWeightP2P` verifies 100% remote parameter address coverage.
+            self._weight_update_session_loaded_params = None
+            return {"mode": "direct_rdma_p2p"}
+        expected = self._get_expected_checkpoint_params(
+            dict(self.named_parameters()).keys(), is_nextn=is_nextn
+        )
+        loaded_expected = expected & session_loaded
+        missing = sorted(expected - session_loaded)
+        summary = {
+            "expected_params": len(expected),
+            "loaded_params": len(loaded_expected),
+            "missing_count": len(missing),
+            "sample_missing": missing[:20],
+        }
+        self._last_weight_update_accounting = summary
+        self._weight_update_session_loaded_params = None
+        log_info_on_rank0(
+            logger,
+            f"[WeightUpdate] DeepseekV4 session parameter accounting: "
+            f"loaded={len(loaded_expected)}/{len(expected)}, "
+            f"missing_count={len(missing)}, sample_missing={missing[:10]}",
+        )
+        return summary
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight

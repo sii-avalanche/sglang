@@ -1852,7 +1852,9 @@ def quant_weight_ue8m0(
 
 # NOTE copy and modified from DeepGEMM
 def transform_scale_ue8m0(sf, mn, use_torch_impl: bool = False):
-    import deep_gemm.utils.layout
+    use_torch_impl = use_torch_impl or not sf.is_cuda
+    if not use_torch_impl:
+        import deep_gemm.utils.layout
 
     get_mn_major_tma_aligned_packed_ue8m0_tensor = (
         _get_mn_major_tma_aligned_packed_ue8m0_tensor_torch_impl

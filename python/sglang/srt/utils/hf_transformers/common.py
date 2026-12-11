@@ -199,6 +199,7 @@ try:
 
     class _DeepseekV4ConfigAlias(_HFDeepseekV3Config):
         model_type = "deepseek_v4"
+        hc_residual_mode = "manifold"
         hc_pre_from_prev_sublayer = False
         # V4 normalizes each attention query head (weightless rmsnorm) before RoPE.
         q_head_norm = True
@@ -216,8 +217,24 @@ try:
         engram_pad_token_id = 2
         engram_compressed_vocab_size = 0
 
+    class _DModelDeepseekV4FlashConfigAlias(_DeepseekV4ConfigAlias):
+        model_type = "dmodel_deepseek_v4_flash"
+
+        def __init__(self, **kwargs):
+            head_dim = kwargs.get("head_dim", 512)
+            qk_rope_head_dim = kwargs.get("qk_rope_head_dim", 64)
+            kwargs.setdefault("n_group", 1)
+            kwargs.setdefault("topk_group", 1)
+            kwargs.setdefault("kv_lora_rank", head_dim)
+            kwargs.setdefault("v_head_dim", head_dim)
+            kwargs.setdefault("qk_nope_head_dim", head_dim - qk_rope_head_dim)
+            if "n_dense_layers" in kwargs:
+                kwargs.setdefault("first_k_dense_replace", kwargs["n_dense_layers"])
+            super().__init__(**kwargs)
+
     _CONFIG_REGISTRY["deepseek_v32"] = _DeepseekV32ConfigAlias
     _CONFIG_REGISTRY["deepseek_v4"] = _DeepseekV4ConfigAlias
+    _CONFIG_REGISTRY["dmodel_deepseek_v4_flash"] = _DModelDeepseekV4FlashConfigAlias
     _CONFIG_REGISTRY.update(
         {cls.model_type: cls for cls in DEEPSEEK_V41_CONFIG_CLASSES}
     )

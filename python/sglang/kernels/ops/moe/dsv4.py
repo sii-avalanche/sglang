@@ -180,6 +180,8 @@ def silu_and_mul_clamp(
     output: torch.Tensor,
     swiglu_limit: float,
 ) -> None:
+    if input.numel() == 0:
+        return
     if _is_xpu:
         from sgl_kernel import silu_and_mul_clamp
 
