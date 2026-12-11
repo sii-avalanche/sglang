@@ -2872,7 +2872,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 return y, post, None, False
 
             if _is_cuda and not _is_hip:
-                from sglang.kernels.ops.layernorm.hy4_ihc import fused_n266_ihc_pre
+                from sglang.kernels.ops.layernorm.ihc import fused_n266_ihc_pre
 
                 y, post = fused_n266_ihc_pre(
                     x,
@@ -3063,9 +3063,9 @@ class DeepseekV4DecoderLayer(nn.Module):
             assert post.shape == (x.shape[0], self.hc_mult)
 
             if _is_cuda and not _is_hip:
-                from sglang.kernels.ops.layernorm.hy4_ihc import fused_hy4_ihc_post
+                from sglang.kernels.ops.layernorm.ihc import fused_ihc_post
 
-                return fused_hy4_ihc_post(x, residual, post.float())
+                return fused_ihc_post(x, residual, post.float())
 
             @compile_in_capture_mode
             def ihc_post_torch_impl(x, residual, post_mix):
@@ -6001,6 +6001,9 @@ class DeepseekV4ForCausalLM(nn.Module):
                 for skipped_checking_pattern in skipped_checking_patterns
             )
         }
+
+    def begin_weight_update_session(self) -> None:
+        self._weight_update_session_loaded_params = set()
 
     def finalize_weight_update_session(self, *, is_nextn: bool = False) -> dict:
         session_loaded = getattr(self, "_weight_update_session_loaded_params", None)

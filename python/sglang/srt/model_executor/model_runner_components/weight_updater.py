@@ -301,7 +301,8 @@ class WeightUpdater:
         if torch.cuda.is_available() and str(self.device).startswith("cuda"):
             torch.cuda.synchronize(self.device)
         model = self.get_model()
-        model._weight_update_session_loaded_params = set()
+        if hasattr(model, "begin_weight_update_session"):
+            model.begin_weight_update_session()
         DefaultModelLoader.restore_weights_before_loading(
             model, torch.device(self.device)
         )
@@ -317,8 +318,6 @@ class WeightUpdater:
         )
         if hasattr(model, "finalize_weight_update_session"):
             model.finalize_weight_update_session()
-        else:
-            model._weight_update_session_loaded_params = None
         if torch.cuda.is_available() and str(self.device).startswith("cuda"):
             torch.cuda.synchronize(self.device)
 
