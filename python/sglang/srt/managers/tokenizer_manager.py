@@ -1601,6 +1601,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 return_routed_experts=obj.return_routed_experts,
                 routed_experts_start_len=obj.routed_experts_start_len,
                 return_indexer_topk=obj.return_indexer_topk,
+                indexer_topk_start_len=obj.indexer_topk_start_len,
                 routed_dp_rank=obj.routed_dp_rank,
                 disagg_prefill_dp_rank=obj.disagg_prefill_dp_rank,
                 priority=obj.priority,
@@ -2646,7 +2647,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 val = recv_obj.indexer_topk[i]
                 if val is not None:
                     if isinstance(val, torch.Tensor):
-                        val = pybase64.b64encode(val.numpy().tobytes()).decode("utf-8")
+                        val = val.numpy().tobytes()
+                    if isinstance(val, bytes) and not state.obj.binary_response:
+                        val = pybase64.b64encode(val).decode("ascii")
                     meta_info["indexer_topk"] = val
                     n = getattr(recv_obj, "indexer_topk_num_layers", None)
                     if n is not None:

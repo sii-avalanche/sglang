@@ -1,5 +1,7 @@
 import dataclasses
 import logging
+import mmap
+import os
 from typing import Optional
 
 import torch
@@ -64,15 +66,21 @@ class BaseHostCache:
     def __init__(
         self, num_tokens: int, num_layers: int, topk_size: int, name: str, device: str
     ):
-        alloc = ALLOC_MEMORY_FUNCS[device]
-        self.buffer = alloc(
-            (num_tokens, num_layers, topk_size),
-            dtype=torch.int32,
-            device="cpu",
-            pin_memory=True,
-            allocator=HostTensorAllocator(),
-        )
-        self.buffer.zero_()
+        shape = (num_tokens, num_layers, topk_size)
+        # Indexer selections arrive in CPU staging tensors. The final scatter
+        # needs ordinary host memory, even when the staging transfer uses DMA.
+        # Map zero-filled pages on demand for the full virtual KV address space.
+        self.pageable = name == "indexer_topk" and bool(os.getenv("SGLANG_INDEXER_REPLAY_DIR"))
+        if self.pageable:
+            storage = mmap.mmap(-1, num_tokens * num_layers * topk_size * 4)
+            self.buffer = torch.frombuffer(storage, dtype=torch.int32).view(shape)
+        else:
+            alloc = ALLOC_MEMORY_FUNCS[device]
+            self.buffer = alloc(
+                shape, dtype=torch.int32, device="cpu", pin_memory=True,
+                allocator=HostTensorAllocator(),
+            )
+            self.buffer.zero_()
         self.num_tokens = num_tokens
         self.num_layers = num_layers
         self.topk_size = topk_size
@@ -82,7 +90,7 @@ class BaseHostCache:
     def destroy(self):
         if self.buffer is None:
             return
-        if _is_cuda or _is_hip:
+        if not self.pageable and (_is_cuda or _is_hip):
             _cuda_host_unregister(self.buffer)
         self.buffer = None
 

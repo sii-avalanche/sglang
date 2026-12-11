@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import (
@@ -178,13 +179,28 @@ class SchedulerBatchResultProcessor:
             )
 
     def _maybe_collect_indexer_topk(self, req: Req):
+        if not req.return_indexer_topk:
+            return
         capturer = get_global_indexer_capturer()
         if capturer is None:
             return
         seqlen = len(req.origin_input_ids) + len(req.output_ids_through_stop)
+        if not 0 <= req.indexer_topk_start_len <= len(req.origin_input_ids):
+            raise ValueError("indexer_topk_start_len outside request prompt")
+        root = os.environ.get("SGLANG_INDEXER_REPLAY_DIR")
+        if root:
+            from sglang.srt.state_capturer.indexer_store import write_indexer_selection
+
+            stop = max(0, seqlen - 1)
+            req.indexer_topk = write_indexer_selection(
+                root, capturer, req.kv.req_pool_idx, self.req_to_token_pool,
+                min(req.indexer_topk_start_len, stop), stop,
+            )
+            return
         req.indexer_topk = capturer.get_topk(
             req_pool_idx=req.kv.req_pool_idx,
             seqlen=seqlen,
+            start_len=req.indexer_topk_start_len,
             req_to_token_pool=self.req_to_token_pool,
         )
 

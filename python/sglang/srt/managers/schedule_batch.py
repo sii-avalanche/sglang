@@ -1037,6 +1037,7 @@ class Req(ReqDllmMixin):
         return_routed_experts: bool = False,
         routed_experts_start_len: int = 0,
         return_indexer_topk: bool = False,
+        indexer_topk_start_len: int = 0,
         eos_token_ids: Optional[Set[int]] = None,
         bootstrap_host: Optional[str] = None,
         bootstrap_port: Optional[int] = None,
@@ -1301,6 +1302,7 @@ class Req(ReqDllmMixin):
         )
 
         self.return_indexer_topk = return_indexer_topk
+        self.indexer_topk_start_len = indexer_topk_start_len
         self.indexer_topk: Optional[torch.Tensor] = (
             None  # cpu tensor: shape (seqlen, num_indexer_layers, index_topk)
         )
