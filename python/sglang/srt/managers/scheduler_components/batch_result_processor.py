@@ -180,26 +180,45 @@ class SchedulerBatchResultProcessor:
     def _maybe_collect_indexer_topk(self, req: Req):
         if not req.return_indexer_topk:
             return
+        if isinstance(getattr(req, "finished_reason", None), FINISH_ABORT):
+            return
         capturer = get_global_indexer_capturer()
         if capturer is None:
             return
-        seqlen = len(req.origin_input_ids) + len(req.output_ids_through_stop)
-        if not 0 <= req.indexer_topk_start_len <= len(req.origin_input_ids):
+        prompt_len = len(req.origin_input_ids)
+        start = req.indexer_topk_start_len
+        if not 0 <= start <= prompt_len:
             raise ValueError("indexer_topk_start_len outside request prompt")
+        max_new_tokens = getattr(
+            getattr(req, "sampling_params", None), "max_new_tokens", None
+        )
+        out_ids = (
+            req.output_ids_through_stop
+            if hasattr(req, "output_ids_through_stop")
+            else req.output_ids
+        )
+        if max_new_tokens == 0:
+            stop = prompt_len
+        else:
+            stop = prompt_len + max(0, len(out_ids) - 1)
         root = envs.SGLANG_INDEXER_REPLAY_DIR.get()
         if root:
             from sglang.srt.state_capturer.indexer_store import write_indexer_selection
 
-            stop = max(0, seqlen - 1)
             req.indexer_topk = write_indexer_selection(
-                root, capturer, req.kv.req_pool_idx, self.req_to_token_pool,
-                min(req.indexer_topk_start_len, stop), stop,
+                root,
+                capturer,
+                req.kv.req_pool_idx,
+                self.req_to_token_pool,
+                start,
+                stop,
             )
             return
         req.indexer_topk = capturer.get_topk(
             req_pool_idx=req.kv.req_pool_idx,
-            seqlen=seqlen,
-            start_len=req.indexer_topk_start_len,
+            seqlen=stop + 1,
+            start_len=start,
+            end_len=stop,
             req_to_token_pool=self.req_to_token_pool,
         )
 

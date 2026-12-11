@@ -534,6 +534,19 @@ class SchedulerWeightUpdaterManager:
                         queue.release_memory_occupation()
             # flush_cache is a no-op once KV is tagged as offloaded, so flush before tagging
             self.flush_cache()
+            from sglang.srt.state_capturer.indexer_topk import (
+                get_global_indexer_capturer,
+            )
+            from sglang.srt.state_capturer.routed_experts import (
+                get_global_experts_capturer,
+            )
+
+            for capturer in (
+                get_global_indexer_capturer(),
+                get_global_experts_capturer(),
+            ):
+                if capturer is not None:
+                    capturer.release_physical_pages()
 
         for tag in tags:
             self.offload_tags.add(tag)

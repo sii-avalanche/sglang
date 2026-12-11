@@ -1600,6 +1600,7 @@ class Envs:
     # ===================================================================
     SGLANG_DSV4_SORT_INDEXER_TOPK = EnvBool(False)
     SGLANG_INDEXER_REPLAY_DIR = EnvStr("")
+    SGLANG_INDEXER_WRITER_THREADS = EnvInt(4)
 
     # ===================================================================
     # Inkling
