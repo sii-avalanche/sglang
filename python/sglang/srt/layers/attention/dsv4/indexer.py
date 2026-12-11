@@ -79,8 +79,26 @@ _arange_cache = {}
 _INT32_MAX = 2147483647
 
 
-def _is_sort_dsv4_indexer_topk_enabled() -> bool:
-    return bool(envs.SGLANG_DSV4_SORT_INDEXER_TOPK.get())
+def _is_sort_dsv4_indexer_topk_enabled(
+    capture_enabled: Optional[bool] = None,
+) -> bool:
+    """Enable deterministic ascending Top-K sort by default whenever indexer
+    capture (`--enable-return-indexer-topk`) is active, unless
+    ``SGLANG_DSV4_SORT_INDEXER_TOPK`` was explicitly set in ``os.environ``.
+    """
+    if envs.SGLANG_DSV4_SORT_INDEXER_TOPK.is_set():
+        return bool(envs.SGLANG_DSV4_SORT_INDEXER_TOPK.get())
+    if capture_enabled:
+        return True
+    try:
+        if get_global_indexer_capturer() is not None:
+            return True
+    except Exception:
+        pass
+    try:
+        return bool(get_exec().features.enable_return_indexer_topk)
+    except Exception:
+        return False
 
 
 def sort_dsv4_indexer_topk_inplace(
@@ -880,13 +898,20 @@ class C4IndexerBackendMixin:
             pad = (0, 0) * (tensor.dim() - 1) + (0, query_rows - tensor.shape[0])
             return F.pad(tensor, pad, value=value)
 
+        def slice_output_to_queries(tensor: torch.Tensor, name: str) -> torch.Tensor:
+            assert tensor.shape[0] >= query_rows, (
+                f"{name} has {tensor.shape[0]} rows, fewer than {query_rows=} query rows"
+            )
+            return tensor if tensor.shape[0] == query_rows else tensor[:query_rows]
+
         c4_seq_lens = match_num_queries(
             indexer_metadata.compressed_seq_lens, value=0 if use_aiter_fp4 else 1
         )
         _c4sl = c4_seq_lens
         page_table = match_num_queries(indexer_metadata.page_table, value=0)
-        c4_sparse_page_indices = match_num_queries(
-            core_metadata.c4_sparse_page_indices, value=-1
+        c4_sparse_page_indices = slice_output_to_queries(
+            core_metadata.c4_sparse_page_indices,
+            "core_metadata.c4_sparse_page_indices",
         )
         _use_tilelang = (
             envs.SGLANG_OPT_USE_TILELANG_INDEXER.get() and not use_fp4_indexer
@@ -918,7 +943,7 @@ class C4IndexerBackendMixin:
 
         indexer_capturer = get_global_indexer_capturer()
         capture_enabled = indexer_capturer is not None
-        sort_topk_enabled = _is_sort_dsv4_indexer_topk_enabled()
+        sort_topk_enabled = _is_sort_dsv4_indexer_topk_enabled(capture_enabled)
 
         hisparse_coordinator = self.hisparse_coordinator
         hisparse_decode = (
@@ -927,17 +952,12 @@ class C4IndexerBackendMixin:
 
         raw_indices = None
         if core_metadata.c4_sparse_raw_indices is not None:
-            raw_indices = (
-                match_num_queries(core_metadata.c4_sparse_raw_indices, value=-1)
-                if sort_topk_enabled
-                else core_metadata.c4_sparse_raw_indices
+            raw_indices = slice_output_to_queries(
+                core_metadata.c4_sparse_raw_indices,
+                "core_metadata.c4_sparse_raw_indices",
             )
         elif capture_enabled or sort_topk_enabled:
-            raw_indices = (
-                torch.full_like(c4_sparse_page_indices, -1)
-                if sort_topk_enabled
-                else torch.empty_like(c4_sparse_page_indices)
-            )
+            raw_indices = torch.full_like(c4_sparse_page_indices, -1)
         elif hisparse_decode:
             raw_indices = hisparse_coordinator.raw_indices_buffer[
                 : c4_sparse_page_indices.size(0)

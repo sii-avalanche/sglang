@@ -5212,6 +5212,19 @@ class Scheduler(
             self.req_to_token_pool.reset_aux_cache_allocator()
             self.grammar_manager.clear()
             self.metrics_reporter.reset_metrics()
+            from sglang.srt.state_capturer.indexer_topk import (
+                get_global_indexer_capturer,
+            )
+            from sglang.srt.state_capturer.routed_experts import (
+                get_global_experts_capturer,
+            )
+
+            for capturer in (
+                get_global_indexer_capturer(),
+                get_global_experts_capturer(),
+            ):
+                if capturer is not None:
+                    capturer.release_physical_pages()
 
             if self.draft_worker:
                 self.draft_worker.clear_cache_pool()
