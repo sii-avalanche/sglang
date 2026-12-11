@@ -1596,6 +1596,12 @@ class Envs:
     SGLANG_OPT_USE_MULTI_STREAM_OVERLAP = EnvBool(True)
 
     # ===================================================================
+    # State capture and RL replay
+    # ===================================================================
+    SGLANG_DSV4_SORT_INDEXER_TOPK = EnvBool(False)
+    SGLANG_INDEXER_REPLAY_DIR = EnvStr("")
+
+    # ===================================================================
     # Inkling
     # ===================================================================
     SGLANG_OPT_USE_FUSED_GATE_TOPK = EnvBool(True)

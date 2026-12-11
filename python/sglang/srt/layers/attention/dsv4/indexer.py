@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -81,8 +80,7 @@ _INT32_MAX = 2147483647
 
 
 def _is_sort_dsv4_indexer_topk_enabled() -> bool:
-    val = os.environ.get("SGLANG_DSV4_SORT_INDEXER_TOPK", "0").strip().lower()
-    return val in ("1", "true", "yes", "on")
+    return bool(envs.SGLANG_DSV4_SORT_INDEXER_TOPK.get())
 
 
 def sort_dsv4_indexer_topk_inplace(

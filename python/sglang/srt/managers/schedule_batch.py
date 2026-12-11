@@ -1303,8 +1303,8 @@ class Req(ReqDllmMixin):
 
         self.return_indexer_topk = return_indexer_topk
         self.indexer_topk_start_len = indexer_topk_start_len
-        self.indexer_topk: Optional[torch.Tensor] = (
-            None  # cpu tensor: shape (seqlen, num_indexer_layers, index_topk)
+        self.indexer_topk: Optional[Union[torch.Tensor, bytes, Dict[str, Any]]] = (
+            None  # cpu tensor (seqlen, num_indexer_layers, index_topk), wire bytes, or zstd block descriptor
         )
         # Customized info
         self.customized_info: Optional[Dict[str, List[Any]]] = None
