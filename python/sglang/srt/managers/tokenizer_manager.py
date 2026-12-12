@@ -537,6 +537,69 @@ def _build_flat_top_logprobs_fields_from_arrays(
     return fields
 
 
+def _binary_output_top_logprobs(values, indices, width: int) -> dict:
+    """Fixed-width candidate rows, with missing candidates padded by (-1, -inf)."""
+    if len(values) != len(indices):
+        raise ValueError("Candidate row counts differ")
+    shape = (len(values), width)
+    if all(
+        scores is not None and ids is not None and len(scores) == len(ids) == width
+        for scores, ids in zip(values, indices)
+    ):
+        logps, token_ids, _ = build_flat_top_logprobs_arrays(values, indices, width)
+    else:
+        token_ids = np.full(shape, -1, dtype=np.int32)
+        logps = np.full(shape, -np.inf, dtype=np.float32)
+        for row, (scores, ids) in enumerate(zip(values, indices)):
+            if scores is None and ids is None:
+                continue
+            if (
+                scores is None
+                or ids is None
+                or len(scores) != len(ids)
+                or len(ids) > width
+            ):
+                raise ValueError("Invalid candidate width")
+            token_ids[row, : len(ids)] = ids
+            logps[row, : len(scores)] = scores
+    return {
+        "version": 1,
+        "shape": list(shape),
+        "ids_i32_le": token_ids.astype("<i4", copy=False).tobytes(),
+        "logps_f32_le": logps.astype("<f4", copy=False).tobytes(),
+    }
+
+
+def _sampling_mask_array(
+    chunks: List[SamplingMaskChunk], attr: str, dtype
+) -> np.ndarray:
+    if not chunks:
+        return np.empty(0, dtype=dtype)
+    if len(chunks) == 1:
+        return np.asarray(getattr(chunks[0], attr), dtype=dtype)
+    return np.concatenate([getattr(c, attr) for c in chunks], dtype=dtype)
+
+
+def _binary_sampling_mask_fields(
+    chunks: List[SamplingMaskChunk], support_logprobs: bool
+) -> dict:
+    lengths = _sampling_mask_array(chunks, "lengths", "<i4")
+    header = {"version": 1, "num_rows": len(lengths)}
+    return {
+        "output_token_sampling_mask_length": len(lengths),
+        "output_token_sampling_mask": {
+            **header,
+            "lengths_i32_le": lengths.tobytes(),
+            "ids_i32_le": _sampling_mask_array(chunks, "token_ids", "<i4").tobytes(),
+        },
+        "output_token_sampling_logprobs": {
+            **header,
+            "mode": "support" if support_logprobs else "selected",
+            "logps_f32_le": _sampling_mask_array(chunks, "logprobs", "<f4").tobytes(),
+        },
+    }
+
+
 def _build_flat_sampling_mask_fields(
     chunks: List[SamplingMaskChunk], return_b64: bool
 ) -> Dict[str, Any]:
@@ -549,9 +612,7 @@ def _build_flat_sampling_mask_fields(
         ("output_token_sampling_mask_row_lengths", "lengths", np.int32),
         ("output_token_sampling_logprobs_flat", "logprobs", np.float32),
     ):
-        values = np.concatenate(
-            [np.empty(0, dtype)] + [getattr(c, attr) for c in chunks]
-        )
+        values = _sampling_mask_array(chunks, attr, dtype)
         if return_b64:
             fields[f"{name}_b64"] = pybase64.b64encode(values.tobytes()).decode("utf-8")
             fields[f"{name}_b64_dtype"] = values.dtype.name
@@ -570,7 +631,8 @@ def _add_sampling_mask_to_meta_info(
 ):
     support_logprobs = state.obj.sampling_logprobs_mode == "support"
     collector = state.token_output_collector
-    flat = collector is None and state.obj.return_flat_raw_sampling_mask
+    binary = state.obj.binary_response and not state.obj.return_flat_raw_sampling_mask
+    flat = collector is None and (binary or state.obj.return_flat_raw_sampling_mask)
     if chunk is not None:
         # The sampled tokens' logprobs, one per token, always stay in meta_info;
         # only the support-sized rows move to the output store.
@@ -603,13 +665,16 @@ def _add_sampling_mask_to_meta_info(
                 state.output_token_sampling_mask
             )
     # Built once on the finished response; streaming is rejected.
-    if state.obj.return_flat_raw_sampling_mask and finished:
-        meta_info.update(
-            _build_flat_sampling_mask_fields(
-                state.output_token_sampling_mask_chunks,
-                return_b64=state.obj.return_flat_raw_sampling_mask_b64,
+    if (flat or state.obj.return_flat_raw_sampling_mask) and finished:
+        chunks = state.output_token_sampling_mask_chunks
+        if binary:
+            meta_info.update(_binary_sampling_mask_fields(chunks, support_logprobs))
+        else:
+            meta_info.update(
+                _build_flat_sampling_mask_fields(
+                    chunks, return_b64=state.obj.return_flat_raw_sampling_mask_b64
+                )
             )
-        )
         if flat and support_logprobs:
             meta_info["output_token_sampling_selected_logprobs"] = (
                 state.output_token_sampling_selected_logprobs
@@ -3529,27 +3594,36 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
                 meta_info["input_top_logprobs"] = state.input_top_logprobs
             use_flat_output = state.obj.return_flat_raw_output_top_logprobs
-            # Built once on the finished response; streaming is rejected and
-            # only that response reaches a non-streaming client.
-            if use_flat_output and finished:
+            use_arrays = use_flat_output or (
+                state.obj.binary_response and not return_text_in_logprobs
+            )
+            # Explicit flat fields take precedence over the negotiated defaults.
+            if use_arrays and finished:
+                values = state.output_top_logprobs_val
+                indices = state.output_top_logprobs_idx
                 try:
-                    meta_info.update(
-                        _build_flat_top_logprobs_fields(
-                            "output",
-                            state.output_top_logprobs_val,
-                            state.output_top_logprobs_idx,
-                            top_logprobs_num,
-                            return_b64=state.obj.return_flat_raw_top_logprobs_b64,
+                    if use_flat_output:
+                        meta_info.update(
+                            _build_flat_top_logprobs_fields(
+                                "output",
+                                values,
+                                indices,
+                                top_logprobs_num,
+                                return_b64=state.obj.return_flat_raw_top_logprobs_b64,
+                            )
                         )
-                    )
+                    else:
+                        meta_info["output_top_logprobs"] = _binary_output_top_logprobs(
+                            values, indices, top_logprobs_num
+                        )
                 except ValueError as e:
-                    use_flat_output = False
+                    use_arrays = False
                     logger.error(
                         "Falling back to nested output top logprobs for rid=%s: %s",
                         meta_info.get("id"),
                         e,
                     )
-            if not use_flat_output:
+            if not use_arrays:
                 if len(state.output_top_logprobs_val) > len(state.output_top_logprobs):
                     state.output_top_logprobs.extend(
                         self.detokenize_top_logprobs_tokens(
