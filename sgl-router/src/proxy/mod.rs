@@ -302,7 +302,9 @@ impl Proxy {
         })?;
         let mut req = self.client_for(protocol).post(url.clone()).body(body);
         for (k, v) in headers {
-            if should_forward_request_header(k) {
+            if should_forward_request_header(k)
+                || (path == "/generate" && k == axum::http::header::ACCEPT)
+            {
                 req = req.header(k, v);
             }
         }
@@ -318,6 +320,12 @@ impl Proxy {
                 Self::classify_reqwest_error_for(worker_url.clone(), e, path)
             })?;
         let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .filter(|v| path == "/generate" && *v == "application/msgpack")
+            .cloned()
+            .unwrap_or_else(|| HeaderValue::from_static("application/json"));
         // Defer breaker recording until after the body completes — a
         // worker that returns 2xx headers and then drops mid-body is
         // still failing the request, and crediting it as healthy lets
@@ -355,10 +363,8 @@ impl Proxy {
         permit.disarm();
         let mut out = Response::new(Body::from(bytes));
         *out.status_mut() = status;
-        out.headers_mut().insert(
-            HeaderName::from_static("content-type"),
-            HeaderValue::from_static("application/json"),
-        );
+        out.headers_mut()
+            .insert(axum::http::header::CONTENT_TYPE, content_type);
         Ok(out)
     }
 

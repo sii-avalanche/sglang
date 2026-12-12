@@ -64,7 +64,6 @@ from sglang.srt.runtime_context import (
     publish,
 )
 from sglang.srt.server_args import PortArgs, ServerArgs
-from sglang.srt.state_capturer.routed_experts_codec import RoutedExpertsEncoder
 from sglang.srt.utils import (
     configure_gc_logging,
     configure_logger,
@@ -95,8 +94,6 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
 
         # Init running status
         self.init_running_status(server_args)
-
-        self.init_routed_experts_encoder()
 
         # Init dispatcher
         self.init_request_dispatcher()
@@ -154,11 +151,6 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
 
         if get_observability().enable_metrics:
             start_cpu_monitor_thread("detokenizer")
-
-    def init_routed_experts_encoder(self):
-        self.routed_experts_encoder = RoutedExpertsEncoder(
-            get_exec().features.routed_experts_encoding
-        )
 
     def init_request_dispatcher(self):
         self._request_dispatcher = TypeBasedDispatcher(
@@ -433,18 +425,12 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             if len(recv_obj.rids) > 0
             else []
         )
-        # Requests that put these into the output store need the rows, so the
-        # tokenizer encodes the remaining ones itself.
         if self.output_store_enabled:
-            routed_experts = indexer_topk = None
-            routed_experts_raw = recv_obj.routed_experts
+            indexer_topk = None
             indexer_topk_raw = recv_obj.indexer_topk
         else:
-            routed_experts = self.routed_experts_encoder.encode_per_request(
-                recv_obj.routed_experts
-            )
             indexer_topk = self._b64_encode_per_request(recv_obj.indexer_topk)
-            routed_experts_raw = indexer_topk_raw = None
+            indexer_topk_raw = None
         return BatchStrOutput(
             rids=recv_obj.rids,
             http_worker_ipcs=self._route_rows(recv_obj, headers),
@@ -479,10 +465,10 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             output_token_entropy_val=recv_obj.output_token_entropy_val,
             output_token_sampling_mask=recv_obj.output_token_sampling_mask,
             output_hidden_states=recv_obj.output_hidden_states,
-            routed_experts=routed_experts,
+            routed_experts=None,
             indexer_topk=indexer_topk,
             indexer_topk_num_layers=recv_obj.indexer_topk_num_layers,
-            routed_experts_raw=routed_experts_raw,
+            routed_experts_raw=recv_obj.routed_experts,
             indexer_topk_raw=indexer_topk_raw,
             customized_info=recv_obj.customized_info,
             placeholder_tokens_idx=None,

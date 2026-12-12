@@ -3176,9 +3176,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         routed_experts.astype(np.int32, copy=False)
                     )
                 elif routed_experts is not None:
-                    # BatchStrOutput is pre-encoded by the detokenizer;
-                    # BatchTokenIDOutput (skip_tokenizer_init) bypasses it.
-                    if not isinstance(routed_experts, str):
+                    if state.obj.binary_response and not isinstance(routed_experts, str):
+                        # Replay clients read int32 even when capture uses narrow IDs.
+                        routed_experts = np.ascontiguousarray(
+                            routed_experts, dtype="<i4"
+                        ).tobytes()
+                    elif not isinstance(routed_experts, str):
                         routed_experts = self.routed_experts_encoder.encode(
                             routed_experts
                         )

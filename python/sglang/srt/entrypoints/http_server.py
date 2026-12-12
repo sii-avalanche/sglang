@@ -48,6 +48,7 @@ from typing import (
 )
 
 import aiohttp
+import msgspec
 import numpy as np
 import orjson
 import requests
@@ -976,12 +977,21 @@ async def generate_request(obj: GenerateReqInput, request: Request):
     return await serve_generate_request(obj, request)
 
 
+def _msgpack_encode_hook(value):
+    if isinstance(value, (np.ndarray, np.generic)):
+        return value.tolist()
+    raise TypeError(f"Unsupported MessagePack value: {type(value).__name__}")
+
+
 async def serve_generate_request(obj: GenerateReqInput, request: Request):
     """Serve an admitted generate request: `generate_request` after its
     contract check. A route that admits requests with its own parser calls
     this directly, so the body is not decoded and checked a second time."""
     if envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get():
         apply_header_overrides(obj, request.headers)
+    obj.binary_response = (
+        not obj.stream and request.headers.get("accept") == "application/msgpack"
+    )
     if obj.stream:
 
         async def stream_results() -> AsyncIterator[bytes]:
@@ -1020,6 +1030,11 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
             ret = await _global_state.tokenizer_manager.generate_request(
                 obj, request
             ).__anext__()
+            if obj.binary_response:
+                return Response(
+                    msgspec.msgpack.encode(ret, enc_hook=_msgpack_encode_hook),
+                    media_type="application/msgpack",
+                )
             return orjson_response(ret)
         except ValueError as e:
             logger.error(f"[http_server] Error: {e}")

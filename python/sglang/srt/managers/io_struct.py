@@ -299,6 +299,8 @@ class GenerateReqInput:
     ] = None
     # Whether to detokenize tokens in text in the returned logprobs.
     return_text_in_logprobs: bool = False
+    # Negotiated by /generate, never supplied in the request body.
+    binary_response: bool = field(default=False, init=False)
     # Return prompt top logprobs as flat arrays plus shape metadata instead of
     # the nested per-position [logprob, token_id, text] lists.
     return_flat_raw_top_logprobs: bool = False
@@ -1247,6 +1249,7 @@ class GenerateReqInput:
                 else None
             ),
         )
+        sub.binary_response = self.binary_response
         cache[i] = sub
         return sub
 
@@ -1918,10 +1921,7 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     output_hidden_states: OutputHiddenStates
 
     # Per-request routed experts (input + output tokens), numpy of shape
-    # (token, layer, top_k). DetokenizerManager encodes them (routed_experts_codec)
-    # into BatchStrOutput unless --output-store-backend is set (see
-    # routed_experts_raw); on the skip_tokenizer_init path the scheduler sends this
-    # straight to TokenizerManager, which encodes on demand.
+    # (token, layer, top_k). TokenizerManager chooses the per-request encoding.
     routed_experts: Optional[List[Optional[np.ndarray]]]
 
     indexer_topk: Optional[List[Optional[torch.Tensor]]]
@@ -2021,10 +2021,7 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     # Hidden states
     output_hidden_states: OutputHiddenStates
 
-    # Per-request routed experts, base64-encoded by DetokenizerManager off the
-    # tokenizer hot path; None with --output-store-backend (see routed_experts_raw).
-    # Underlying tensor shape is (token, layer, top_k);
-    # see BatchTokenIDOutput.routed_experts.
+    # Legacy encoded field. New senders use routed_experts_raw.
     routed_experts: Optional[List[Optional[str]]]
 
     indexer_topk: Optional[List[Optional[str]]]
@@ -2073,8 +2070,8 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     input_top_logprobs_idx_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_flat_null_prefix: Optional[List[Optional[int]]] = None
 
-    # Unencoded routed_experts / indexer_topk, sent instead of the base64 fields when
-    # --output-store-backend is set; TokenizerManager encodes them per request.
+    # Routed experts stay raw until response negotiation. The output store
+    # also needs raw indexer rows.
     routed_experts_raw: Optional[List[Optional[np.ndarray]]] = None
     indexer_topk_raw: Optional[List[Optional[torch.Tensor]]] = None
 
