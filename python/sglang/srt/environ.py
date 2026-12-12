@@ -1600,6 +1600,7 @@ class Envs:
     # State capture and RL replay
     # ===================================================================
     SGLANG_DSV4_SORT_INDEXER_TOPK = EnvBool(False)
+    SGLANG_DSV4_INDEXER_TP_SYNC = EnvBool(True)
     SGLANG_INDEXER_REPLAY_DIR = EnvStr("")
     SGLANG_INDEXER_WRITER_THREADS = EnvInt(4)
 

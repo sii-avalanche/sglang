@@ -101,6 +101,26 @@ def _is_sort_dsv4_indexer_topk_enabled(
         return False
 
 
+def _broadcast_dsv4_indexer_indices_from_rank0(tensor: torch.Tensor) -> None:
+    """Broadcast rank 0's selected C4 indexer indices across the attention TP group.
+
+    Ensures all attention TP ranks attend to the exact same KV slots that rank 0
+    captures for RL indexer replay (CUDA-Graph safe via pynccl_comm).
+    """
+    group = get_parallel().attn_tp_group
+    if group.world_size == 1:
+        return
+    if (
+        tensor.device.type == "cuda"
+        and torch.cuda.is_current_stream_capturing()
+        and group.pynccl_comm is not None
+    ):
+        with group.pynccl_comm.change_state(enable=True):
+            group.pynccl_comm.broadcast(tensor, src=0)
+    else:
+        group.broadcast(tensor, src=0)
+
+
 def sort_dsv4_indexer_topk_inplace(
     raw_indices: torch.Tensor,
     page_indices: torch.Tensor,
@@ -943,7 +963,13 @@ class C4IndexerBackendMixin:
 
         indexer_capturer = get_global_indexer_capturer()
         capture_enabled = indexer_capturer is not None
+        return_indexer_enabled = bool(get_exec().features.enable_return_indexer_topk)
         sort_topk_enabled = _is_sort_dsv4_indexer_topk_enabled(capture_enabled)
+        tp_sync_enabled = (
+            return_indexer_enabled
+            and get_parallel().attn_tp_group.world_size > 1
+            and bool(envs.SGLANG_DSV4_INDEXER_TP_SYNC.get())
+        )
 
         hisparse_coordinator = self.hisparse_coordinator
         hisparse_decode = (
@@ -1137,6 +1163,13 @@ class C4IndexerBackendMixin:
 
         if sort_topk_enabled and raw_indices is not None:
             sort_dsv4_indexer_topk_inplace(raw_indices, c4_sparse_page_indices)
+
+        if tp_sync_enabled:
+            _broadcast_dsv4_indexer_indices_from_rank0(c4_sparse_page_indices)
+            if (
+                hisparse_decode or core_metadata.c4_sparse_raw_indices is not None
+            ) and raw_indices is not None:
+                _broadcast_dsv4_indexer_indices_from_rank0(raw_indices)
 
         if hisparse_coordinator is not None:
             if hisparse_decode:
