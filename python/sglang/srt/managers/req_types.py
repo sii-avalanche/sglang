@@ -554,6 +554,15 @@ class FINISHED_MATCHED_REGEX(BaseFinishReason):
         }
 
 
+class FINISH_REPEAT(BaseFinishReason):
+    def __init__(self, repeat_length: int):
+        super().__init__()
+        self.repeat_length = repeat_length
+
+    def to_json(self):
+        return {"type": "repeat", "repeat_length": self.repeat_length}
+
+
 class FINISH_LENGTH(BaseFinishReason):
     def __init__(self, length: int):
         super().__init__()

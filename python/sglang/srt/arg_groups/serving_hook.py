@@ -583,6 +583,11 @@ def handle_other_validations(server_args: Any):
                 "_handle_other_validations",
                 preferred_sampling_params=preferred_sampling_params,
             )
+        for key in ("repeat_min_count", "repeat_min_length", "repeat_max_length"):
+            if key in preferred_sampling_params:
+                raise ValueError(
+                    f"{key} is not supported in --preferred-sampling-params"
+                )
         if "watermark" in preferred_sampling_params:
             raise ValueError(
                 "watermark is not supported in --preferred-sampling-params"

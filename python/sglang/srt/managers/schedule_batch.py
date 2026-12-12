@@ -98,6 +98,7 @@ from sglang.srt.managers.req_types import (
     FINISH_LENGTH,
     FINISH_MATCHED_STR,
     FINISH_MATCHED_TOKEN,
+    FINISH_REPEAT,
     FINISHED_MATCHED_REGEX,
     MM_PAD_SHIFT_VALUE,
     BaseFinishReason,
@@ -147,6 +148,7 @@ from sglang.srt.observability.req_time_stats import (
     DPControllerReqTimeStats,
     SchedulerReqTimeStats,
 )
+from sglang.srt.sampling.repetition import RollingHashState
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -552,6 +554,7 @@ class Req(ReqDllmMixin):
                 "__req__": weakref.proxy(self)
             }
         self.sampling_params = sampling_params
+        self._init_repeat_state()
         self.custom_logit_processor = custom_logit_processor
         # Running page count of DeepseekOCRNoRepeatNGramLogitProcessor's page guard.
         self.page_guard_state: Optional[PageGuardState] = None
@@ -1454,6 +1457,16 @@ class Req(ReqDllmMixin):
         elsewhere (a beam group, the dLLM context limit)."""
         self.finished_reason = reason
 
+    def _init_repeat_state(self):
+        params = self.sampling_params
+        self.repeat_state = None
+        if params.repeat_min_count is not None:
+            self.repeat_state = RollingHashState(
+                min_count=params.repeat_min_count,
+                min_repeat_length=params.repeat_min_length or 1,
+                max_repeat_length=params.repeat_max_length,
+            )
+
     def update_finish_state(self, new_accepted_len: int = 1):
         if self.finished():
             return
@@ -1496,6 +1509,11 @@ class Req(ReqDllmMixin):
             self.finished_reason = FINISH_MATCHED_TOKEN(matched=self.output_ids[-1])
             return
 
+        if self.repeat_state is not None:
+            repeat_length = self.repeat_state.has_repeat(self.output_ids)
+            if repeat_length:
+                self.finished_reason = FINISH_REPEAT(repeat_length)
+
     def reset_for_retract(self):
         # Increment retraction count before resetting other state. We should not reset this
         # since we are tracking the total number of retractions for each request.
@@ -1534,6 +1552,7 @@ class Req(ReqDllmMixin):
             self.weight_version_events = truncate_weight_version_events(
                 self.weight_version_events, num_kept_tokens=self.send_token_offset
             )
+            self._init_repeat_state()
         # Reads output_ids, which input_embeds discards above.
         self.reset_dllm_progress()
 

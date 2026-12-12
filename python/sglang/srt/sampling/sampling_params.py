@@ -206,6 +206,11 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     is_normalized: bool = False  # set by normalize()
     ebnf_full_assistant: bool = False
 
+    # Append request fields to preserve existing msgspec array positions.
+    repeat_min_count: Optional[int] = None
+    repeat_min_length: Optional[int] = None
+    repeat_max_length: Optional[int] = None
+
     def __post_init__(self):
         # For non-optional params, treat None as "use default" so that callers
         # (e.g. /generate) can pass null without crashing verify().
@@ -267,7 +272,25 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         if self.top_k == -1:
             self.top_k = TOP_K_ALL  # whole vocabulary
 
+    def _verify_repeat_params(self):
+        if self.repeat_min_count is None:
+            if self.repeat_min_length is not None or self.repeat_max_length is not None:
+                raise ValueError("Repeat length bounds require repeat_min_count.")
+            return
+
+        if type(self.repeat_min_count) is not int or self.repeat_min_count < 2:
+            raise ValueError("repeat_min_count must be an integer >= 2.")
+        for name in ("repeat_min_length", "repeat_max_length"):
+            length = getattr(self, name)
+            if length is not None and (type(length) is not int or length < 1):
+                raise ValueError(f"{name} must be a positive integer.")
+        if self.repeat_max_length is not None and self.repeat_max_length < (
+            self.repeat_min_length or 1
+        ):
+            raise ValueError("repeat_max_length must be >= repeat_min_length.")
+
     def verify(self, vocab_size):
+        self._verify_repeat_params()
         validate_n(self.n)
         if self.beam_width is not None and self.beam_width < 1:
             raise ValueError(f"beam_width must be at least 1, got {self.beam_width}.")
