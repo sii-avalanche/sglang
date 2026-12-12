@@ -234,6 +234,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Set by processors that already build input_ids from the request's own
     # tokens, so the retokenize-avoidance rebuild below has nothing to add.
     preserve_processor_input_ids = False
+    strict_image_input_ids = False
     # None lets the worker count follow where preprocessing actually runs; a
     # model that measured its own optimum assigns a number instead. See
     # `_resolve_auto_mm_processor_worker_num`.
@@ -1460,6 +1461,8 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                         dtype=input_ids.dtype,
                     )
                 except Exception as e:
+                    if self.strict_image_input_ids:
+                        raise ValueError(f"Cannot preserve image input_ids: {e}") from e
                     logger.warning(
                         f"Due to {e}, falling back to decode+retokenize, which may change prompt length (token drift)."
                     )

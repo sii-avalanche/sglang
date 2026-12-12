@@ -4,6 +4,7 @@ import time
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from itertools import groupby
 from typing import Any, List, Optional, Union
 
 import torch
@@ -223,6 +224,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         self.model_type = hf_config.model_type
+        self.strict_image_input_ids = self.model_type.startswith("qwen")
         self.uses_media_artifacts_without_cache = self.model_type in (
             "qwen3_vl",
             "qwen3_vl_moe",
@@ -984,6 +986,20 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             mrope_position_delta,
         )
 
+    def _expand_input_ids(self, original_ids, counts, placeholder_token_id):
+        # Rollout clients may have already expanded each image into patch tokens.
+        if self.strict_image_input_ids and placeholder_token_id is not None:
+            runs = [
+                sum(1 for _ in group)
+                for token, group in groupby(original_ids)
+                if token == placeholder_token_id
+            ]
+            if runs == counts:
+                return list(original_ids)
+            if runs != [1] * len(counts):
+                raise ValueError(f"Expected image token counts {counts}, got {runs}")
+        return super()._expand_input_ids(original_ids, counts, placeholder_token_id)
+
     async def _process_mm_data_uncached(
         self,
         image_data: List[Union[str, bytes]],
@@ -993,8 +1009,18 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         **kwargs,
     ):
         entry_time = time.perf_counter()
+        preserve_ids = (
+            self.strict_image_input_ids
+            and isinstance(input_text, list)
+            and image_data
+            and not any(isinstance(item, dict) for item in image_data)
+            and not request_obj.video_data
+            and not request_obj.audio_data
+            and envs.SGLANG_MM_AVOID_RETOKENIZE.get()
+        )
         base_output = await self.legacy_load_mm_data(
             prompt=input_text,
+            input_ids=input_text if preserve_ids else None,
             image_data=image_data,
             video_data=request_obj.video_data,
             audio_data=request_obj.audio_data,
