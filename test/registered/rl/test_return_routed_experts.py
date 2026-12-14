@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -439,7 +440,11 @@ class TestRoutedExpertsStartLen(CustomTestCase):
 
         cropped_resp = self._send(
             self._build_payload(
-                routed_experts_start_len=start_len, extra_key="routed-span-cold"
+                routed_experts_start_len=start_len,
+                routed_experts_digests=hashlib.sha256(
+                    full_rows[:start_len]
+                ).hexdigest(),
+                extra_key="routed-span-cold",
             )
         ).json()
         cropped_rows = self._routed_experts(cropped_resp)
@@ -461,11 +466,9 @@ class TestRoutedExpertsStartLen(CustomTestCase):
             {
                 "start": start_len,
                 "end": seqlen - 1,
-                "recomputed_prefix": {
-                    "start": 0,
-                    "end": start_len,
-                    "sha256": hashlib.sha256(full_rows[:start_len]).hexdigest(),
-                },
+                "recomputed_start": 0,
+                "patches": [],
+                "digests": hashlib.sha256(full_rows).hexdigest(),
             },
         )
 
@@ -511,6 +514,7 @@ class TestRoutedExpertsStartLen(CustomTestCase):
             self._build_payload(
                 extra_key=cache_salt,
                 routed_experts_start_len=start_len,
+                routed_experts_digests="0" * 64,
             )
         ).json()
 
@@ -529,13 +533,15 @@ class TestRoutedExpertsStartLen(CustomTestCase):
             expected,
             f"expected {expected} rows, got {rows.shape[0]}",
         )
+        span = second["meta_info"]["routed_experts_span"]
+        self.assertIsNone(span["recomputed_start"])
+        self.assertEqual(span["start"], start_len)
+        self.assertEqual(span["end"], self._seqlen(second) - 1)
+        (patch,) = span["patches"]
+        self.assertEqual((patch["start"], patch["end"]), (0, start_len))
         self.assertEqual(
-            second["meta_info"]["routed_experts_span"],
-            {
-                "start": start_len,
-                "end": self._seqlen(second) - 1,
-                "recomputed_prefix": None,
-            },
+            base64.b64decode(patch["experts"]),
+            self._routed_experts(first)[:start_len].tobytes(),
         )
 
     def _assert_aborted(self, resp, expected_substring: str):

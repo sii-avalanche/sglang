@@ -163,15 +163,14 @@ class SchedulerBatchResultProcessor:
         )
 
         expected_rows = max(0, seqlen - 1 - start_len)
-        # Disaggregated prefill and decode keep separate captures. A digest from
-        # one worker cannot attest to the combined response.
-        if self.disaggregation_mode == DisaggregationMode.NULL:
+        if req.routed_experts_digests is not None and start_len <= seqlen - 1:
             req.routed_experts_span = routed_experts_span(
                 capturer,
                 req_pool_idx=req.kv.req_pool_idx,
                 req_to_token_pool=self.req_to_token_pool,
-                start=min(start_len, max(0, seqlen - 1)),
-                end=max(0, seqlen - 1),
+                delta=req.routed_experts,
+                previous=req.routed_experts_digests,
+                start=start_len,
                 recomputed_start=req.routed_experts_recomputed_start,
             )
         if (

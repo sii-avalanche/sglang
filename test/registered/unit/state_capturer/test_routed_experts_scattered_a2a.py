@@ -1,7 +1,9 @@
 """DeepEP-family backend recognition in RoutedExpertsCapturer."""
 
+import base64
 import hashlib
 import unittest
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest import mock
 
@@ -9,6 +11,7 @@ import torch
 
 from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.state_capturer import routed_experts as re_mod
+from sglang.srt.state_capturer.base import BaseHostCache, TopkCaptureOutput
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -86,46 +89,55 @@ class TestGetLocalSliceBackendBranch(CustomTestCase):
 
 
 class TestRoutedExpertsSpan(CustomTestCase):
-    def test_hashes_only_the_recomputed_overlap(self):
-        cap = object.__new__(re_mod.RoutedExpertsCapturer)
-        rows = torch.arange(18, dtype=torch.int32).reshape(6, 1, 3)
-        cap.host_cache = SimpleNamespace(buffer=rows)
-        pool = SimpleNamespace(req_to_token=torch.tensor([[5, 3, 1, 0, 2, 4]]))
+    def setUp(self):
+        self.cap = object.__new__(re_mod.RoutedExpertsCapturer)
+        self.cap._routing_blocks = OrderedDict()
+        self.host = object.__new__(BaseHostCache)
+        self.host.buffer = torch.arange(520, dtype=torch.int32).reshape(520, 1, 1)
+        self.host.write_versions = None
+        self.host._write_id = 0
+        self.cap.host_cache = self.host
+        self.pool = SimpleNamespace(req_to_token=torch.arange(519, -1, -1)[None, :])
 
-        span = re_mod.routed_experts_span(
-            cap,
+    def span(self, start, end, previous):
+        return re_mod.routed_experts_span(
+            self.cap,
             req_pool_idx=0,
-            req_to_token_pool=pool,
-            start=3,
-            end=5,
-            recomputed_start=1,
-        )
-
-        self.assertEqual(
-            span,
-            {
-                "start": 3,
-                "end": 5,
-                "recomputed_prefix": {
-                    "start": 1,
-                    "end": 3,
-                    "sha256": hashlib.sha256(rows[[3, 1]].numpy()).hexdigest(),
-                },
-            },
-        )
-
-    def test_cache_hit_does_not_read_prefix_rows(self):
-        cap = mock.Mock()
-        span = re_mod.routed_experts_span(
-            cap,
-            req_pool_idx=0,
-            req_to_token_pool=None,
-            start=3,
-            end=5,
+            req_to_token_pool=self.pool,
+            delta=self.host.buffer[self.pool.req_to_token[0, start:end]],
+            previous=previous,
+            start=start,
             recomputed_start=None,
         )
-        self.assertEqual(span, {"start": 3, "end": 5, "recomputed_prefix": None})
-        cap.get_topk.assert_not_called()
+
+    def test_extending_a_partial_block_is_not_a_patch(self):
+        original = self.span(0, 259, "")
+        self.assertTrue(re_mod.valid_routing_digests(original["digests"], 259))
+        self.assertFalse(re_mod.valid_routing_digests(original["digests"], 256))
+        self.assertFalse(re_mod.valid_routing_digests("z" * 64, 256))
+        second = self.span(259, 520, original["digests"])
+        self.assertEqual(second["patches"], [])
+        self.assertEqual(len(second["digests"]), 3 * 64)
+        with mock.patch.object(hashlib, "sha256", wraps=hashlib.sha256) as sha:
+            self.assertEqual(self.span(520, 520, second["digests"])["patches"], [])
+            sha.assert_not_called()
+
+    def test_slot_overwrite_and_cache_substitution(self):
+        original = self.span(0, 259, "")
+        TopkCaptureOutput(
+            torch.tensor([519]), torch.tensor([[[-1]]], dtype=torch.int32), self.host
+        ).finalize()
+        changed = self.span(259, 520, original["digests"])
+        (patch,) = changed["patches"]
+        self.assertEqual((patch["start"], patch["end"]), (0, 256))
+        expected = self.host.buffer[self.pool.req_to_token[0, :256]].numpy()
+        self.assertEqual(base64.b64decode(patch["experts"]), expected.tobytes())
+        self.pool.req_to_token[0, 257] = 0
+        changed = self.span(259, 520, original["digests"])
+        self.assertEqual(
+            [(p["start"], p["end"]) for p in changed["patches"]], [(0, 256), (256, 259)]
+        )
+        self.assertEqual(self.span(520, 520, changed["digests"])["patches"], [])
 
 
 if __name__ == "__main__":

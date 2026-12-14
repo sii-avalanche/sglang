@@ -2,6 +2,7 @@ import dataclasses
 import logging
 from typing import Optional
 
+import numpy as np
 import torch
 
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -73,11 +74,25 @@ class BaseHostCache:
             allocator=HostTensorAllocator(),
         )
         self.buffer.zero_()
+        self.write_versions = None
+        self._write_id = 0
         self.num_tokens = num_tokens
         self.num_layers = num_layers
         self.topk_size = topk_size
         self.name = name
         self._log_allocation()
+
+    def write(self, locations, values):
+        self.buffer[locations] = values
+        # Only version slots after a request opts in to routing digests.
+        if self.write_versions is not None:
+            self._write_id += 1
+            self.write_versions[locations.numpy()] = self._write_id
+
+    def slot_versions(self):
+        if self.write_versions is None:
+            self.write_versions = np.zeros(len(self.buffer), dtype=np.int64)
+        return self.write_versions
 
     def destroy(self):
         if self.buffer is None:
@@ -115,7 +130,7 @@ class TopkCaptureOutput:
         self.topk = fn(self.topk)
 
     def finalize(self):
-        self.host_cache.buffer[self.out_cache_loc] = self.topk
+        self.host_cache.write(self.out_cache_loc, self.topk)
 
 
 class BaseTopkCapturer:
@@ -218,5 +233,5 @@ class BaseTopkCapturer:
                 host_cache=self.host_cache,
             )
         out_cache_loc_cpu = out_cache_loc.cpu()
-        self.host_cache.buffer[out_cache_loc_cpu] = slice_gpu.cpu()
+        self.host_cache.write(out_cache_loc_cpu, slice_gpu.cpu())
         return None

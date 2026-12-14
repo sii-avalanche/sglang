@@ -263,6 +263,8 @@ class GenerateReqInput:
     # `[routed_experts_start_len, seqlen - 1)`. Must be in [0, prompt_tokens].
     # 0 = full sequence.
     routed_experts_start_len: int = 0
+    # Concatenated SHA256 hex digests, one per 256 expert rows. Empty opts in on turn one.
+    routed_experts_digests: Optional[str] = None
     return_indexer_topk: bool = False
 
     # The modalities of the image data [image, multi-images, video]
@@ -979,6 +981,7 @@ class GenerateReqInput:
             ),
             return_routed_experts=self.return_routed_experts,
             routed_experts_start_len=self.routed_experts_start_len,
+            routed_experts_digests=self.routed_experts_digests,
             return_indexer_topk=self.return_indexer_topk,
             modalities=self.modalities[i] if self.modalities else None,
             session_params=self.session_params,
@@ -1075,6 +1078,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     return_routed_experts: bool = False
     # See GenerateReqInput.routed_experts_start_len.
     routed_experts_start_len: int = 0
+    # Concatenated SHA256 hex digests, one per 256 expert rows. Empty opts in on turn one.
+    routed_experts_digests: Optional[str] = None
     return_indexer_topk: bool = False
 
     # Session info for continual prompting

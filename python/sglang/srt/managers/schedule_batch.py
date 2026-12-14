@@ -1036,6 +1036,7 @@ class Req(ReqDllmMixin):
         return_hidden_states: ReturnHiddenStatesMode = False,
         return_routed_experts: bool = False,
         routed_experts_start_len: int = 0,
+        routed_experts_digests: Optional[str] = None,
         return_indexer_topk: bool = False,
         eos_token_ids: Optional[Set[int]] = None,
         bootstrap_host: Optional[str] = None,
@@ -1296,6 +1297,7 @@ class Req(ReqDllmMixin):
         # capture routed experts
         self.return_routed_experts = return_routed_experts
         self.routed_experts_start_len = routed_experts_start_len
+        self.routed_experts_digests = routed_experts_digests
         # Track actual prefill work, including work scheduled after a retraction.
         self.routed_experts_recomputed_start: Optional[int] = None
         self.routed_experts_span: Optional[dict] = None
@@ -2873,7 +2875,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
             recorded_start = req.routed_experts_recomputed_start
             if (
-                req.return_routed_experts
+                req.routed_experts_digests is not None
                 and pre_len < min(seq_len, req.routed_experts_start_len)
                 and (recorded_start is None or pre_len < recorded_start)
             ):
