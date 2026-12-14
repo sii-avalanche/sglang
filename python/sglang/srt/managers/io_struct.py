@@ -1630,6 +1630,7 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     input_top_logprobs_val_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_idx_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_flat_null_prefix: Optional[List[Optional[int]]] = None
+    routed_experts_span: Optional[List[Optional[dict]]] = None
 
 
 class BatchStrOutput(BaseBatchReq, kw_only=True):
@@ -1724,6 +1725,7 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     input_top_logprobs_val_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_idx_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_flat_null_prefix: Optional[List[Optional[int]]] = None
+    routed_experts_span: Optional[List[Optional[dict]]] = None
 
 
 class BatchEmbeddingOutput(BaseBatchReq, kw_only=True):

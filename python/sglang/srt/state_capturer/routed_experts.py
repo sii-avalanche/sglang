@@ -1,3 +1,4 @@
+import hashlib
 from typing import Any, Optional
 
 import numpy as np
@@ -11,6 +12,7 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.moe import get_moe_a2a_backend
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import (
     get_exec,
@@ -148,6 +150,33 @@ def destroy_global_experts_capturer():
     if (capturer := get_resources().experts_capturer) is not None:
         capturer.destroy()
     get_resources().experts_capturer = None
+
+
+def routed_experts_span(
+    capturer: RoutedExpertsCapturer,
+    *,
+    req_pool_idx: int,
+    req_to_token_pool: ReqToTokenPool,
+    start: int,
+    end: int,
+    recomputed_start: Optional[int],
+) -> dict:
+    """Describe the increment and hash any overlap with already recorded rows."""
+    overlap = None
+    if recomputed_start is not None and recomputed_start < start:
+        rows = capturer.get_topk(
+            req_pool_idx=req_pool_idx,
+            seqlen=start + 1,
+            req_to_token_pool=req_to_token_pool,
+            start_len=recomputed_start,
+        )
+        # get_topk reads contiguous int32 rows from the existing host capture.
+        overlap = {
+            "start": recomputed_start,
+            "end": start,
+            "sha256": hashlib.sha256(rows.numpy()).hexdigest(),
+        }
+    return {"start": start, "end": end, "recomputed_prefix": overlap}
 
 
 def extract_routed_experts_from_meta_info(data):

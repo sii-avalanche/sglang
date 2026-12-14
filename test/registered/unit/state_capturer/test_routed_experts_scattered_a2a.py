@@ -1,5 +1,6 @@
 """DeepEP-family backend recognition in RoutedExpertsCapturer."""
 
+import hashlib
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -82,6 +83,49 @@ class TestGetLocalSliceBackendBranch(CustomTestCase):
         ):
             out = self._slice(cap, n_local=999)
         self.assertTrue(torch.equal(out, buf[6:10, :, : self.K]))
+
+
+class TestRoutedExpertsSpan(CustomTestCase):
+    def test_hashes_only_the_recomputed_overlap(self):
+        cap = object.__new__(re_mod.RoutedExpertsCapturer)
+        rows = torch.arange(18, dtype=torch.int32).reshape(6, 1, 3)
+        cap.host_cache = SimpleNamespace(buffer=rows)
+        pool = SimpleNamespace(req_to_token=torch.tensor([[5, 3, 1, 0, 2, 4]]))
+
+        span = re_mod.routed_experts_span(
+            cap,
+            req_pool_idx=0,
+            req_to_token_pool=pool,
+            start=3,
+            end=5,
+            recomputed_start=1,
+        )
+
+        self.assertEqual(
+            span,
+            {
+                "start": 3,
+                "end": 5,
+                "recomputed_prefix": {
+                    "start": 1,
+                    "end": 3,
+                    "sha256": hashlib.sha256(rows[[3, 1]].numpy()).hexdigest(),
+                },
+            },
+        )
+
+    def test_cache_hit_does_not_read_prefix_rows(self):
+        cap = mock.Mock()
+        span = re_mod.routed_experts_span(
+            cap,
+            req_pool_idx=0,
+            req_to_token_pool=None,
+            start=3,
+            end=5,
+            recomputed_start=None,
+        )
+        self.assertEqual(span, {"start": 3, "end": 5, "recomputed_prefix": None})
+        cap.get_topk.assert_not_called()
 
 
 if __name__ == "__main__":
