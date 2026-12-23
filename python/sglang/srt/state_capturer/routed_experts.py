@@ -1,3 +1,6 @@
+import hashlib
+import re
+from collections import OrderedDict
 from typing import Any, Optional
 
 import numpy as np
@@ -11,6 +14,7 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.moe import get_moe_a2a_backend
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import (
     get_exec,
@@ -67,6 +71,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         num_fused_shared_experts: int,
         device: str,
     ):
+        self._routing_blocks = OrderedDict()
         self.num_fused_shared_experts = num_fused_shared_experts
         topk_size = model_config.hf_text_config.num_experts_per_tok
         num_layers = model_config.hf_text_config.num_hidden_layers
@@ -148,6 +153,89 @@ def destroy_global_experts_capturer():
     if (capturer := get_resources().experts_capturer) is not None:
         capturer.destroy()
     get_resources().experts_capturer = None
+
+
+ROUTING_BLOCK_ROWS = 256
+
+
+def valid_routing_digests(digests: str, start: int) -> bool:
+    count = (start + ROUTING_BLOCK_ROWS - 1) // ROUTING_BLOCK_ROWS
+    return (
+        isinstance(digests, str)
+        and len(digests) == 64 * count
+        and re.fullmatch("[0-9a-f]*", digests) is not None
+    )
+
+
+def routed_experts_span(
+    capturer: RoutedExpertsCapturer,
+    *,
+    req_pool_idx: int,
+    req_to_token_pool: ReqToTokenPool,
+    delta: torch.Tensor,
+    previous: str,
+    start: int,
+    recomputed_start: Optional[int],
+) -> dict:
+    """Compare the actual KV slots with the caller's last routing snapshot.
+
+    A cache hit can refer to another request. Reuse a digest only when every
+    slot and its write version match, including across chunked prefill.
+    """
+    end = start + len(delta)
+    slots = req_to_token_pool.req_to_token[req_pool_idx, :end].cpu().numpy()
+    host = capturer.host_cache
+    versions = host.slot_versions()[slots]
+    cache = capturer._routing_blocks
+    digests, patches = [], []
+    for left in range(0, end, ROUTING_BLOCK_ROWS):
+        right = min(left + ROUTING_BLOCK_ROWS, end)
+        key = (slots[left:right].tobytes(), versions[left:right].tobytes())
+        digest = cache.get(key)
+        rows = None
+        if digest is None:
+            if left >= start:
+                rows = delta[left - start : right - start].numpy()
+            else:
+                rows = host.buffer.numpy()[slots[left:right]]
+            digest = hashlib.sha256(rows).hexdigest()
+            cache[key] = digest
+            # Bound per-worker storage even if every request has unique slots.
+            if len(cache) > 8192:
+                cache.popitem(last=False)
+        else:
+            cache.move_to_end(key)
+
+        offset = len(digests) * 64
+        digests.append(digest)
+        if left >= start:
+            continue
+        # The old tail may be a partial block that grew in this request.
+        old_end = min(start, right)
+        actual = digest
+        if old_end < right:
+            if rows is None:
+                rows = host.buffer.numpy()[slots[left:right]]
+            actual = hashlib.sha256(rows[: old_end - left]).hexdigest()
+        if actual != previous[offset : offset + 64]:
+            if rows is None:
+                rows = host.buffer.numpy()[slots[left:right]]
+            patches.append(
+                {
+                    "start": left,
+                    "end": old_end,
+                    "experts": pybase64.b64encode(rows[: old_end - left]).decode(
+                        "ascii"
+                    ),
+                }
+            )
+    return {
+        "start": start,
+        "end": end,
+        "digests": "".join(digests),
+        "patches": patches,
+        "recomputed_start": recomputed_start,
+    }
 
 
 def extract_routed_experts_from_meta_info(data):

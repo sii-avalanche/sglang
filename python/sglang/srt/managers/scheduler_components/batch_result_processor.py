@@ -50,7 +50,10 @@ from sglang.srt.sampling.sampling_params import (
 )
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
-from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+from sglang.srt.state_capturer.routed_experts import (
+    get_global_experts_capturer,
+    routed_experts_span,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.coordinator import BeamCoordinator
@@ -160,6 +163,16 @@ class SchedulerBatchResultProcessor:
         )
 
         expected_rows = max(0, seqlen - 1 - start_len)
+        if req.routed_experts_digests is not None and start_len <= seqlen - 1:
+            req.routed_experts_span = routed_experts_span(
+                capturer,
+                req_pool_idx=req.kv.req_pool_idx,
+                req_to_token_pool=self.req_to_token_pool,
+                delta=req.routed_experts,
+                previous=req.routed_experts_digests,
+                start=start_len,
+                recomputed_start=req.routed_experts_recomputed_start,
+            )
         if (
             req.routed_experts is not None
             and req.routed_experts.shape[0] != expected_rows

@@ -333,7 +333,10 @@ from sglang.srt.speculative.eagle_utils import (
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.uno_validation import validate_uno_request
 from sglang.srt.state_capturer.indexer_topk import destroy_global_indexer_capturer
-from sglang.srt.state_capturer.routed_experts import destroy_global_experts_capturer
+from sglang.srt.state_capturer.routed_experts import (
+    destroy_global_experts_capturer,
+    valid_routing_digests,
+)
 from sglang.srt.utils import (
     DynamicGradMode,
     configure_gc_logger,
@@ -2797,6 +2800,7 @@ class Scheduler(
                 return_hidden_states=recv_req.return_hidden_states,
                 return_routed_experts=recv_req.return_routed_experts,
                 routed_experts_start_len=recv_req.routed_experts_start_len,
+                routed_experts_digests=recv_req.routed_experts_digests,
                 return_indexer_topk=recv_req.return_indexer_topk,
                 eos_token_ids=self.model_config.hf_eos_token_id,
                 bootstrap_host=recv_req.bootstrap_host,
@@ -3090,6 +3094,12 @@ class Scheduler(
 
         if recv_req.return_routed_experts:
             error_msg = None
+            digests = recv_req.routed_experts_digests
+            if digests is not None:
+                if self.disaggregation_mode != DisaggregationMode.NULL:
+                    error_msg = "Routing digests require colocated prefill and decode"
+                elif not valid_routing_digests(digests, recv_req.routed_experts_start_len):
+                    error_msg = "Invalid routed_experts_digests for the requested prefix"
             if recv_req.routed_experts_start_len < 0:
                 error_msg = (
                     f"{recv_req.routed_experts_start_len=} is lower than 0. "
@@ -3105,6 +3115,7 @@ class Scheduler(
 
             if error_msg is not None:
                 req.routed_experts_start_len = 0
+                req.routed_experts_digests = None
                 req.set_finish_with_abort(error_msg)
                 self._add_request_to_queue(req)
                 return

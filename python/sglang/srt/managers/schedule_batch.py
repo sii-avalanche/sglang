@@ -1036,6 +1036,7 @@ class Req(ReqDllmMixin):
         return_hidden_states: ReturnHiddenStatesMode = False,
         return_routed_experts: bool = False,
         routed_experts_start_len: int = 0,
+        routed_experts_digests: Optional[str] = None,
         return_indexer_topk: bool = False,
         eos_token_ids: Optional[Set[int]] = None,
         bootstrap_host: Optional[str] = None,
@@ -1296,6 +1297,10 @@ class Req(ReqDllmMixin):
         # capture routed experts
         self.return_routed_experts = return_routed_experts
         self.routed_experts_start_len = routed_experts_start_len
+        self.routed_experts_digests = routed_experts_digests
+        # Track actual prefill work, including work scheduled after a retraction.
+        self.routed_experts_recomputed_start: Optional[int] = None
+        self.routed_experts_span: Optional[dict] = None
         self.routed_experts: Optional[torch.Tensor] = (
             None  # cpu tensor: shape (seqlen, topk)
         )
@@ -2018,6 +2023,7 @@ class Req(ReqDllmMixin):
 
         self.prefix_indices = torch.empty((0,), dtype=torch.int64)
         self.routed_experts = None
+        self.routed_experts_span = None
         self.indexer_topk = None
         self.last_node = None
         self.kv.cache_protected_len = 0
@@ -2866,6 +2872,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         for i, (req, seq_len, pre_len) in enumerate(zip(reqs, seq_lens, prefix_lens)):
             assert seq_len - pre_len == req.extend_range.length
+
+            recorded_start = req.routed_experts_recomputed_start
+            if (
+                req.routed_experts_digests is not None
+                and pre_len < min(seq_len, req.routed_experts_start_len)
+                and (recorded_start is None or pre_len < recorded_start)
+            ):
+                req.routed_experts_recomputed_start = pre_len
 
             req.extend_batch_idx += 1
 
