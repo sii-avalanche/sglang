@@ -9,6 +9,7 @@ use axum::{
 };
 use futures_util::{stream, StreamExt};
 use reqwest::Client;
+use serde_json::Value;
 use tracing::{debug, error};
 
 use crate::{
@@ -63,6 +64,61 @@ impl std::fmt::Debug for Router {
             .field("enable_igw", &self.enable_igw)
             .field("retry_config", &self.retry_config)
             .finish()
+    }
+}
+
+/// Preserve the complete SGLang `/generate` JSON body, including extension
+/// fields that are not part of the typed protocol schema.
+#[derive(Clone)]
+struct RawGenerateRequest {
+    body: Value,
+    is_stream: bool,
+    model: Option<String>,
+    text: String,
+}
+
+impl RawGenerateRequest {
+    fn from_value(body: Value) -> Self {
+        let is_stream = body
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let model = body.get("model").and_then(Value::as_str).map(str::to_owned);
+        let text = body
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| body.get("input_ids").map(Value::to_string))
+            .unwrap_or_default();
+        Self {
+            body,
+            is_stream,
+            model,
+            text,
+        }
+    }
+}
+
+impl serde::Serialize for RawGenerateRequest {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.body.serialize(serializer)
+    }
+}
+
+impl GenerationRequest for RawGenerateRequest {
+    fn is_stream(&self) -> bool {
+        self.is_stream
+    }
+
+    fn get_model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    fn extract_text_for_routing(&self) -> String {
+        self.text.clone()
     }
 }
 
@@ -753,6 +809,17 @@ impl RouterTrait for Router {
         model_id: Option<&str>,
     ) -> Response {
         self.route_typed_request(headers, body, "/generate", model_id)
+            .await
+    }
+
+    async fn route_generate_raw(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: &Value,
+        model_id: Option<&str>,
+    ) -> Response {
+        let raw = RawGenerateRequest::from_value(body.clone());
+        self.route_typed_request(headers, &raw, "/generate", model_id)
             .await
     }
 
