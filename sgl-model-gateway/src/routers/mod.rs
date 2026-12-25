@@ -90,6 +90,20 @@ pub trait RouterTrait: Send + Sync + Debug {
             .into_response()
     }
 
+    /// Route a raw generate request without dropping extension fields.
+    async fn route_generate_raw(
+        &self,
+        _headers: Option<&HeaderMap>,
+        _body: &serde_json::Value,
+        _model_id: Option<&str>,
+    ) -> Response {
+        (
+            StatusCode::NOT_IMPLEMENTED,
+            "Raw generate endpoint not implemented",
+        )
+            .into_response()
+    }
+
     /// Route a chat completion request
     async fn route_chat(
         &self,
