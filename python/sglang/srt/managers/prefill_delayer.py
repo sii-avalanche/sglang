@@ -129,9 +129,9 @@ class PrefillDelayer:
 
         # Fields packed per rank into the all-gather tensor: prefillable,
         # token_watermark_force_allow, running_batch, max_prefill_bs,
-        # waiting_queue_len.
+        # waiting_queue_len, queue_wait_ms.
         self._global_info_buffer = torch.empty(
-            (dp_size_dim, parallel.attn_tp_size, 5),
+            (dp_size_dim, parallel.attn_tp_size, 6),
             dtype=torch.int64,
             device=self._gather_device,
         )
@@ -183,14 +183,20 @@ class PrefillDelayer:
             and ((x := self._token_usage_low_watermark) is not None)
             and (token_usage < x)
         )
+        local_queue_wait_ms = 0.0
+        if self._queue_trigger_enabled and prev_state is not None:
+            local_queue_wait_ms = (
+                time.perf_counter() - prev_state.start_time
+            ) * 1000.0
 
         # Gather global states
-        tp0_info = self._gather_info(
+        tp0_info, global_queue_wait_ms = self._gather_info(
             local_prefillable=local_prefillable,
             local_token_watermark_force_allow=local_token_watermark_force_allow,
             running_batch=running_batch,
             max_prefill_bs=max_prefill_bs,
             waiting_queue_len=waiting_queue_len,
+            queue_wait_ms=local_queue_wait_ms,
         )
         global_prefillable = tp0_info[:, 0]
         global_token_watermark_force_allow = tp0_info[:, 1]
@@ -266,10 +272,12 @@ class PrefillDelayer:
                     queue_min_effective > 0
                     and global_waiting_queue_max < queue_min_effective
                 )
-                if queue_condition and prev_state is not None:
-                    elapsed_ms = (time.perf_counter() - prev_state.start_time) * 1000.0
-                    if elapsed_ms >= self._max_delay_ms:
-                        queue_condition = False
+                # The timeout must use a value gathered from all ranks. Using
+                # each rank's local elapsed time can make TP ranks disagree on
+                # the same scheduling pass, leaving one rank in prefill forward
+                # while another waits for the next collective.
+                if queue_condition and global_queue_wait_ms >= self._max_delay_ms:
+                    queue_condition = False
 
             slot_condition = (
                 max_running_requests - global_running_batch_max
@@ -358,6 +366,7 @@ class PrefillDelayer:
         running_batch: int = 0,
         max_prefill_bs: int = 0,
         waiting_queue_len: int = 0,
+        queue_wait_ms: float = 0.0,
     ):
         local_info = torch.tensor(
             [
@@ -366,6 +375,7 @@ class PrefillDelayer:
                 running_batch,
                 max_prefill_bs,
                 waiting_queue_len,
+                int(queue_wait_ms),
             ],
             device=self._gather_device,
             dtype=torch.int64,
@@ -375,8 +385,9 @@ class PrefillDelayer:
             local_info,
             group=self._gather_group,
         )
-        tp0_info = self._global_info_buffer[:, 0, :]
-        return tp0_info
+        tp0_info = self._global_info_buffer[:, 0, :5]
+        global_queue_wait_ms = int(self._global_info_buffer[:, :, 5].max().item())
+        return tp0_info, global_queue_wait_ms
 
 
 class PrefillDelayerSinglePassExecutor:
